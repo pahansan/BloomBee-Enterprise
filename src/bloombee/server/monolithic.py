@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
@@ -57,6 +58,9 @@ class MonolithicSpanExecutor:
         self.out_tok = None
         self.out_hid = None
         self._pos = 0
+        self.rows = 0
+        self.kv_rows = None
+        self._row_graphs = {}
 
         cfg = config
         self.hidden = int(cfg.hidden_size)
@@ -67,13 +71,18 @@ class MonolithicSpanExecutor:
         self.inter = int(cfg.intermediate_size)
 
         self.blocks = list(blocks)
+        self.n_layers = len(self.blocks)
         self._hf_cache = None
         self._hf_forwards: List = []
         self._pack(blocks)
         if self.is_cpu:
             self._hf_forwards = [self._cache_friendly_forward(b) for b in self.blocks]
         self.cos, self.sin, self.sin_signed = self._rope_tables()
-        self._allocate(len(blocks))
+        # the GPU path reads the packed copies only; dropping the HF layers here
+        # frees a second full model (1.7B: 3.1 GiB) once Pack has run
+        if not self.is_cpu:
+            self.blocks = []
+        self._allocate(self.n_layers)
         self._session_started = False
         self._graphs: Dict[int, Tuple[torch.cuda.CUDAGraph, torch.Tensor]] = {}
         self._capture_failed = set()
@@ -206,6 +215,33 @@ class MonolithicSpanExecutor:
         """
         return F.rms_norm(x, (x.shape[-1],), w, self.eps)
 
+    def _attend(self, q: torch.Tensor, kc: torch.Tensor, vc: torch.Tensor,
+                mask: torch.Tensor) -> torch.Tensor:
+        """GQA attention without SDPA; `mask` is [b, 1, t, S] additive.
+
+        SDPA with such a mask picks the math fallback and costs 0.19 ms per layer
+        at one row and 1.33 ms at eight; the mask add and the softmax then run on a
+        broadcast copy of [rows, heads, t, S].
+
+        The two products are issued as flat `bmm` over (batch * kv_head) rather than
+        as a 5-D broadcast matmul: torch's broadcast path for [b, kv, groups, t, hd]
+        lands on a batched-GEMV kernel that costs 38 us per layer at one row, while
+        the same math spelled as `bmm` of [b*kv, groups*t, hd] costs 16 us, so the
+        28-layer step loses 0.7 ms for nothing. Same arithmetic, same order of the
+        reduction, only a kernel-selection difference.
+        """
+        b, n_heads, t, hd = q.shape
+        n_kv = self.n_kv
+        groups = n_heads // n_kv
+        s = kc.shape[-2]
+        qb = q.reshape(b * n_kv, groups * t, hd)
+        kb = kc.reshape(b * n_kv, s, hd).transpose(1, 2)
+        scores = torch.bmm(qb, kb).view(b, n_kv, groups, t, s)
+        scores = scores * (hd ** -0.5) + mask.view(b, 1, 1, t, -1)
+        probs = torch.softmax(scores, dim=-1).view(b * n_kv, groups * t, s)
+        out = torch.bmm(probs, vc.reshape(b * n_kv, s, hd))
+        return out.view(b, n_heads, t, hd)
+
     @staticmethod
     def _rotate(t: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, hd: int) -> torch.Tensor:
         """`sin` here is the signed table `[-sin1, sin2]` (see _rope_tables).
@@ -275,19 +311,172 @@ class MonolithicSpanExecutor:
             if t == 1:
                 kc.index_copy_(2, positions.reshape(-1), k)
                 vc.index_copy_(2, positions.reshape(-1), v)
-                attn = F.scaled_dot_product_attention(q, kc, vc, attn_mask=mask, enable_gqa=True)
+                attn = self._attend(q, kc, vc, mask)
             else:
                 kc[:, :, :t] = k
                 vc[:, :, :t] = v
-                attn = F.scaled_dot_product_attention(
-                    q, kc[:, :, :t], vc[:, :, :t], attn_mask=mask, enable_gqa=True
-                )
+                attn = self._attend(q, kc[:, :, :t], vc[:, :, :t], mask)
             h = h + attn.transpose(1, 2).reshape(b, t, self.n_heads * hd) @ w["o_w"].t()
             n = self._rms(h, w["ln2"])
             gu = n @ w["gu_w"].t()
             g, u = gu.split([self.inter, self.inter], dim=-1)
             h = h + F.silu(g).mul_(u) @ w["down_w"].t()
         return h
+
+    # ------------------------------------------------------------- row batching
+    def enable_rows(self, rows: int) -> None:
+        """Serve `rows` sessions concurrently in one replay (one KV row per session).
+
+        Each session keeps its own slot in a [rows, heads, max_len, dim] cache and
+        its own position; one replay processes one token per session, so the weights
+        are read once for all of them. Only the paths a chain stage needs are
+        captured: hidden states in/out and tokens in/tokens out.
+        """
+        self.rows = int(rows)
+        dev, dt, hd = self.device, self.dtype, self.head_dim
+        self.kv_rows = [
+            (torch.zeros(self.rows, self.n_kv, self.max_len, hd, dtype=dt, device=dev),
+             torch.zeros(self.rows, self.n_kv, self.max_len, hd, dtype=dt, device=dev))
+            for _ in self.packed
+        ]
+        self.pos_rows = torch.zeros(self.rows, dtype=torch.long, device=dev)
+        self.pos_now = torch.zeros(self.rows, dtype=torch.long, device=dev)
+        self.tok_rows = torch.zeros(self.rows, 1, dtype=torch.long, device=dev)
+        self.x_rows = torch.zeros(self.rows, 1, self.hidden, dtype=dt, device=dev)
+        self.out_tok_rows = torch.zeros(self.rows, 1, dtype=torch.long, device=dev)
+        self.out_hid_rows = torch.zeros(self.rows, 1, self.hidden, dtype=dt, device=dev)
+        self._row_graphs = {}
+        # The width must not depend on how many clients happen to be online: a
+        # different GEMM tiling can flip a token at an fp16 near-tie, and then the
+        # same prompt would decode differently depending on the load.
+        if not self.is_cpu:
+            self._capture_rows()
+        logger.info("[MONOLITHIC] row mode: %d rows, one replay per step", self.rows)
+
+    def _stack_rows(self, h: torch.Tensor, positions: torch.Tensor, mask: Optional[torch.Tensor] = None,
+                    kv: Optional[Sequence[Tuple[torch.Tensor, torch.Tensor]]] = None) -> torch.Tensor:
+        """Span math over rows [b, t, H]; every row has its own positions.
+
+        `positions` is [b] (one token per row) or [b, t] (a prompt: t positions of
+        one row). The row cache is [rows, heads, seq, dim]; a row's write is one
+        `index_copy_` over the flattened [rows*heads*seq, dim] view, so no per-head
+        loop and no strided copy for attention.
+        """
+        b, t, _ = h.shape
+        hd = self.head_dim
+        if positions.dim() == 1:  # one per row, or one per token of a single row
+            positions = positions.view(b, t) if positions.numel() == b * t else positions.view(b, 1)
+        pflat = positions.reshape(-1)
+        cos = self.cos.index_select(0, pflat).view(b, 1, t, hd)
+        sin = self.sin_signed.index_select(0, pflat).view(b, 1, t, hd)
+        if mask is None:
+            mask = self.causal.index_select(0, pflat).view(b, 1, t, -1)
+        heads = torch.arange(self.n_kv, device=self.device).view(1, -1)
+        row_base = (torch.arange(b, device=self.device) * self.n_kv).view(b, 1) + heads  # [b, heads]
+        for li, w in enumerate(self.packed):
+            n = self._rms(h, w["ln1"])
+            qkv = torch.addmm(w["qkv_b"], n.reshape(-1, self.hidden), w["qkv_w"].t()).view(b, t, -1)
+            q, k, v = qkv.split([self.n_heads * hd, self.n_kv * hd, self.n_kv * hd], dim=-1)
+            q = q.view(b, t, self.n_heads, hd)
+            k = k.view(b, t, self.n_kv, hd)
+            v = v.view(b, t, self.n_kv, hd)
+            if w["q_norm"] is not None:
+                q = self._rms(q, w["q_norm"])
+            if w["k_norm"] is not None:
+                k = self._rms(k, w["k_norm"])
+            q = self._rotate(q.transpose(1, 2), cos, sin, hd)
+            k = self._rotate(k.transpose(1, 2), cos, sin, hd)
+            v = v.transpose(1, 2)
+            kc, vc = (self.kv_rows if kv is None else kv)[li]
+            flat_k = kc.view(-1, hd)
+            flat_v = vc.view(-1, hd)
+            # one write for every (row, head, position): the address of a row's
+            # token is (row * heads + head) * max_len + position
+            idx = (row_base[:, :, None] * self.max_len + positions[:, None, :]).reshape(-1)
+            flat_k.index_copy_(0, idx, k.reshape(-1, hd))
+            flat_v.index_copy_(0, idx, v.reshape(-1, hd))
+            if t == 1:
+                keys_k, keys_v = kc, vc
+            else:  # a prompt fills positions 0..t-1 of its row: only those can be read
+                keys_k, keys_v = kc[:, :, :t], vc[:, :, :t]
+            attn = self._attend(q, keys_k, keys_v, mask)
+            h = torch.addmm(
+                h.reshape(b * t, self.hidden),
+                attn.transpose(1, 2).reshape(b * t, self.n_heads * hd),
+                w["o_w"].t(),
+            ).view(b, t, self.hidden)
+            n = self._rms(h, w["ln2"])
+            gu = n.reshape(-1, self.hidden).matmul(w["gu_w"].t()).view(b, t, -1)
+            g, u = gu.split([self.inter, self.inter], dim=-1)
+            h = torch.addmm(
+                h.reshape(b * t, self.hidden),
+                F.silu(g).mul_(u).reshape(b * t, self.inter),
+                w["down_w"].t(),
+            ).view(b, t, self.hidden)
+        return h
+
+    def _capture_rows(self) -> None:
+        pos, tok = self.pos_rows, self.tok_rows
+
+        def fwd_hidden():
+            return self._stack_rows(self.x_rows, pos)
+
+        def fwd_tokens():
+            h = F.embedding(tok, self.embed_w)
+            return self._head_rows(self._stack_rows(h, pos))
+
+        for out_tok, fn in ((False, fwd_hidden), (True, fwd_tokens)):
+            if out_tok and self.lm_w is None:
+                continue
+            dst = self.out_tok_rows if out_tok else self.out_hid_rows
+            with torch.no_grad():
+                for _ in range(3):
+                    dst.copy_(fn())
+                torch.cuda.synchronize()
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, pool=torch.cuda.graph_pool_handle()):
+                    dst.copy_(fn())
+            self._row_graphs[out_tok] = (g, dst)
+        logger.info("[MONOLITHIC] captured row graphs for %d rows", self.rows)
+
+    def prefill_row(self, row: int, ids: torch.Tensor) -> torch.Tensor:
+        """Prompt of one session into its own KV row; returns the first token."""
+        ids = ids.to(device=self.device, dtype=torch.long)
+        t = ids.shape[1]
+        if t > 1:
+            pos = torch.arange(t, device=self.device)
+            causal = torch.triu(torch.ones(t, t, device=self.device, dtype=torch.bool), diagonal=1)
+            mask = torch.zeros(1, 1, t, t, dtype=self.dtype, device=self.device).masked_fill(causal, float("-inf"))
+            kv = [(kc[row:row + 1], vc[row:row + 1]) for kc, vc in self.kv_rows]
+            with torch.no_grad():
+                h = F.embedding(ids, self.embed_w)
+                out = self._stack_rows(h, pos, mask, kv=kv)
+                tok = self._head(out) if self.lm_w is not None else out[:, -1:]
+            self.pos_now[row] = t  # a prompt starts the session on this row
+            return tok
+        # a single-token prompt continues that row
+        return self.step_rows(ids, only_row=row)
+
+    def step_rows(self, tokens: torch.Tensor, active: Optional[torch.Tensor] = None,
+                  only_row: Optional[int] = None, out_tokens: bool = True) -> torch.Tensor:
+        """One token per active row in a single replay (or just `only_row`)."""
+        tokens = tokens.to(device=self.device, dtype=torch.long).reshape(self.rows, 1)
+        if active is None:
+            active = torch.ones(self.rows, dtype=torch.bool, device=self.device)
+        else:
+            active = active.to(device=self.device, dtype=torch.bool)
+        if only_row is not None:
+            active = torch.zeros(self.rows, dtype=torch.bool, device=self.device)
+            active[only_row] = True
+        # always the configured width: identical math for one client and for many
+        out_tok = bool(out_tokens and self.lm_w is not None)
+        g, dst = self._row_graphs[out_tok]
+        if out_tok:
+            self.tok_rows.copy_(tokens)
+        self.pos_rows.copy_(self.pos_now)
+        g.replay()
+        self.pos_now += active.to(torch.long)
+        return dst.clone()
 
     # -------------------------------------------------------------------- api
     def begin_session(self) -> None:
@@ -458,7 +647,7 @@ class MonolithicSpanExecutor:
         import copy as _copy
 
         other = _copy.copy(self)
-        other._allocate(len(self.blocks))
+        other._allocate(self.n_layers)
         other._graphs = {}
         other._prefill_graphs = {}
         other._x = {}
@@ -477,6 +666,12 @@ class MonolithicSpanExecutor:
     def _head(self, out: torch.Tensor) -> torch.Tensor:
         hn = self._rms(out[:, -1:], self.norm_w)
         logits = hn.reshape(1, -1) @ self.lm_w.t()
+        return logits.argmax(-1, keepdim=True)
+
+    def _head_rows(self, out: torch.Tensor) -> torch.Tensor:
+        """lm_head for every row of the row cache: [R, 1, H] -> [R, 1] tokens."""
+        hn = self._rms(out, self.norm_w)
+        logits = hn.reshape(hn.shape[0], -1) @ self.lm_w.t()
         return logits.argmax(-1, keepdim=True)
 
     def _capture(self, in_tok: bool, out_tok: bool):
@@ -535,11 +730,17 @@ class MonolithicSpanExecutor:
         self._pos += 1
         return dst.clone()
 
-    def step_tokens(self, ids: torch.Tensor) -> torch.Tensor:
-        """ids [1,T] int64 -> token ids [1,k] (head) or hidden states [1,T,H]."""
+    def step_tokens(self, ids: torch.Tensor, apply_head: Optional[bool] = None) -> torch.Tensor:
+        """ids [1,T] int64 -> token ids [1,k] (head) or hidden states [1,T,H].
+
+        apply_head=False forces hidden states even when this span owns the lm_head
+        (an edge node that applies the head only after the last stage answered).
+        """
         ids = ids.to(device=self.device, dtype=torch.long)
         t = ids.shape[1]
-        out_tok = self.lm_w is not None
+        out_tok = (self.lm_w is not None) if apply_head is None else bool(apply_head)
+        if out_tok and self.lm_w is None:
+            raise RuntimeError("cannot apply the lm_head: this span does not own one")
         if t > 1:  # prefill
             if not self.is_cpu and self._pos == 0 and out_tok and os.environ.get("BLOOMBEE_PREFILL_GRAPH", "0") == "1":
                 try:
@@ -571,6 +772,18 @@ class MonolithicSpanExecutor:
             if self._pos >= self.max_len:
                 break
         return torch.cat(outs, dim=1)
+
+    def step_hidden(self, hidden: torch.Tensor) -> torch.Tensor:
+        """hidden states in -> hidden states out, no head (middle and edge spans)."""
+        hidden = hidden.to(device=self.device, dtype=self.dtype)
+        if hidden.shape[1] > 1:  # prompt rows
+            return self.prefill(hidden)
+        return self._run_one(False, False, hidden)
+
+    def apply_head(self, hidden: torch.Tensor) -> torch.Tensor:
+        """hidden states in -> token ids out (norm + lm_head on the last row)."""
+        hidden = hidden.to(device=self.device, dtype=self.dtype)
+        return self._head(hidden[:, -1:]) if self.lm_w is not None else hidden
 
     def decode(self, hidden: torch.Tensor) -> torch.Tensor:
         """hidden states in -> hidden states out (the head is used in token mode only)."""
@@ -622,12 +835,27 @@ class MonolithicService:
                     import time as _t
                     _t0 = _t.perf_counter()
                     with torch.no_grad():
-                        _out = self.executor.step_tokens(payload).detach().to("cpu")
+                        _out = self.executor.step_tokens(payload[0], payload[1]).detach().to("cpu")
                     self._n = getattr(self, "_n", 0) + 1
                     self._acc = getattr(self, "_acc", 0.0) + (_t.perf_counter() - _t0)
                     if self._n % 32 == 0:
                         logger.info("[MONOLITHIC] token step %.2f ms step over last %d", 1000 * self._acc / 32, self._n)
                         self._acc = 0.0
+                    self._resp.put(_out)
+                elif cmd == "hidden":
+                    import time as _t
+                    _t0 = _t.perf_counter()
+                    with torch.no_grad():
+                        _out = self.executor.step_hidden(payload).detach().to("cpu")
+                    self._n = getattr(self, "_n", 0) + 1
+                    self._acc = getattr(self, "_acc", 0.0) + (_t.perf_counter() - _t0)
+                    if self._n % 32 == 0:
+                        logger.info("[MONOLITHIC] hidden step %.2f ms over last %d", 1000 * self._acc / 32, self._n)
+                        self._acc = 0.0
+                    self._resp.put(_out)
+                elif cmd == "head":
+                    with torch.no_grad():
+                        _out = self.executor.apply_head(payload).detach().to("cpu")
                     self._resp.put(_out)
                 elif cmd == "step":
                     import time as _t
@@ -641,8 +869,25 @@ class MonolithicService:
                         logger.info("[MONOLITHIC] executor %.2f ms/step over last %d steps", 1000 * self._acc / 32, self._n)
                         self._acc = 0.0
                     self._resp.put(_out)
-                elif cmd == "stop":
-                    return
+                elif cmd == "prefill_row":
+                    import time as _t
+                    _t0 = _t.perf_counter()
+                    with torch.no_grad():
+                        _out = self.executor.prefill_row(payload[0], payload[1]).detach().to("cpu")
+                    self._n = getattr(self, "_n", 0) + 1
+                    self._acc = getattr(self, "_acc", 0.0) + (_t.perf_counter() - _t0)
+                    self._resp.put(_out)
+                elif cmd == "rows":
+                    import time as _t
+                    _t0 = _t.perf_counter()
+                    with torch.no_grad():
+                        _out = self.executor.step_rows(payload[0], payload[1]).detach().to("cpu")
+                    self._n = getattr(self, "_n", 0) + 1
+                    self._acc = getattr(self, "_acc", 0.0) + (_t.perf_counter() - _t0)
+                    if self._n % 32 == 0:
+                        logger.info("[MONOLITHIC] row step %.2f ms over last %d", 1000 * self._acc / 32, self._n)
+                        self._acc = 0.0
+                    self._resp.put(_out)
             except Exception as exc:  # propagate to the handler
                 self._resp.put(exc)
 
@@ -654,8 +899,26 @@ class MonolithicService:
     def end(self) -> None:
         self._req.put(("end", None))
 
-    def step_tokens(self, ids_cpu: torch.Tensor) -> torch.Tensor:
-        self._req.put(("tokens", ids_cpu))
+    def begin_session(self) -> None:
+        self._req.put(("begin", True))
+        self._resp.get()
+
+    def step_hidden(self, hidden_cpu: torch.Tensor) -> torch.Tensor:
+        self._req.put(("hidden", hidden_cpu))
+        out = self._resp.get()
+        if isinstance(out, BaseException):
+            raise out
+        return out
+
+    def apply_head(self, hidden_cpu: torch.Tensor) -> torch.Tensor:
+        self._req.put(("head", hidden_cpu))
+        out = self._resp.get()
+        if isinstance(out, BaseException):
+            raise out
+        return out
+
+    def step_tokens(self, ids_cpu: torch.Tensor, apply_head: Optional[bool] = None) -> torch.Tensor:
+        self._req.put(("tokens", (ids_cpu, apply_head)))
         out = self._resp.get()
         if isinstance(out, BaseException):
             raise out
@@ -663,6 +926,20 @@ class MonolithicService:
 
     def step(self, hidden_cpu: torch.Tensor) -> torch.Tensor:
         self._req.put(("step", hidden_cpu))
+        out = self._resp.get()
+        if isinstance(out, BaseException):
+            raise out
+        return out
+
+    def prefill_row(self, row: int, ids_cpu: torch.Tensor) -> torch.Tensor:
+        self._req.put(("prefill_row", (row, ids_cpu)))
+        out = self._resp.get()
+        if isinstance(out, BaseException):
+            raise out
+        return out
+
+    def step_rows(self, tokens_cpu: torch.Tensor, active_cpu: torch.Tensor) -> torch.Tensor:
+        self._req.put(("rows", (tokens_cpu, active_cpu)))
         out = self._resp.get()
         if isinstance(out, BaseException):
             raise out
@@ -725,6 +1002,10 @@ def build_services(module_backends, max_len: int, replicas: int = 1) -> List[Mon
     model_name = getattr(ordered[0].config, "_name_or_path", None)
     want_embed = indices[0] == 0
     want_head = indices[-1] == int(getattr(ordered[0].config, "num_hidden_layers", -1)) - 1
+    if os.environ.get("BLOOMBEE_HEAD_ON_EDGE", "0") == "1":
+        # Edge-node layout: the worker holding the embed also holds norm+lm_head,
+        # so the middle stages never stream the huge head matrix in fp32.
+        want_head = want_embed
     if model_name and (want_embed or want_head):
         try:
             executor.enable_head(model_name, want_embed=want_embed, want_head=want_head)
@@ -734,7 +1015,14 @@ def build_services(module_backends, max_len: int, replicas: int = 1) -> List[Mon
         # A middle span has no embed/head to load, but it still serves hidden
         # states: capture its graph now, while capture is still allowed.
         executor._precapture()
-    services = [MonolithicService(executor)]
+
+    def _decorate(svc: "MonolithicService") -> "MonolithicService":
+        # the chain asks a service whether its span embeds / owns the lm_head
+        svc.want_embed = bool(want_embed and executor.embed_w is not None)
+        svc.want_head = bool(want_head and executor.lm_w is not None)
+        return svc
+
+    services = [_decorate(MonolithicService(executor))]
     # Each replica carries a full static K/V cache, so cap the total by a budget
     # (default 1 GiB): the rest of the sessions then stay on the standard path.
     # BLOOMBEE_MONO_SESSIONS raises the replica count explicitly.
@@ -746,11 +1034,10 @@ def build_services(module_backends, max_len: int, replicas: int = 1) -> List[Mon
         logger.info("[MONOLITHIC] replica count limited to %d by the KV budget (%.0f MiB each)", by_mem, kv_mb)
         replicas = by_mem
     for _ in range(max(0, int(replicas) - 1)):
-        services.append(MonolithicService(executor.clone()))
+        services.append(_decorate(MonolithicService(executor.clone())))
     if len(services) > 1:
         logger.info("[MONOLITHIC] %d executor replicas (weights shared, KV per session)", len(services))
     return services
-
 
 class MonolithicPool:
     """Hands one executor replica to each active session, across forked handlers.
@@ -774,14 +1061,22 @@ class MonolithicPool:
     def __len__(self) -> int:
         return len(self.services)
 
-    def acquire(self):
-        """Return a free slot index, or None when every replica is busy."""
-        with self._lock:
-            for i in range(len(self.services)):
-                if not self._busy[i]:
-                    self._busy[i] = 1
-                    return i
-        return None
+    def acquire(self, timeout=None):
+        """Return a free slot index, or None when every replica is busy.
+
+        With a timeout, wait for a replica instead of failing immediately: a chain
+        connection uses this to queue for admission rather than being dropped.
+        """
+        deadline = None if timeout is None else time.monotonic() + float(timeout)
+        while True:
+            with self._lock:
+                for i in range(len(self.services)):
+                    if not self._busy[i]:
+                        self._busy[i] = 1
+                        return i
+            if deadline is None or time.monotonic() >= deadline:
+                return None
+            time.sleep(0.005)
 
     def release(self, slot: int) -> None:
         with self._lock:
