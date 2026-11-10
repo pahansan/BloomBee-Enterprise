@@ -852,6 +852,48 @@ class ModuleContainer(threading.Thread):
             for i in range(num_handlers)
         ]
 
+        # [MONOLITHIC] optional graph-captured span executor (lives in this process: CUDA-safe,
+        # handlers are forked and cannot initialize CUDA). Opt-in via BLOOMBEE_MONOLITHIC=1.
+        if os.environ.get("BLOOMBEE_MONOLITHIC", "0") == "1":
+            _skip = None
+            if getattr(server_info, "adapters", ()):
+                _skip = "adapters are configured"
+            else:
+                for _b in self.module_backends.values():
+                    _pol = getattr(getattr(_b, "cache_manager", None), "offloading_policy", None)
+                    if torch.cuda.is_available() and _pol is not None and (
+                        getattr(_pol, "w_cpu_percent", 0) > 0 or getattr(_pol, "w_disk_percent", 0) > 0
+                    ):
+                        _skip = "weight offloading (w_gpu_percent < 100) is enabled"
+                        break
+                    if getattr(_b, "module_shards", None) and len(_b.module_shards) > 1:
+                        _skip = "tensor parallel across several devices"
+                        break
+            if _skip:
+                logger.warning("[MONOLITHIC] disabled: %s; the standard path keeps this feature", _skip)
+            else:
+                try:
+                    from bloombee.server.monolithic import build_pool
+
+                    # One executor (KV cache + graphs) per active session, handed out
+                    # by a process-shared pool. A single shared executor made
+                    # concurrent sessions overwrite each other's KV and positions;
+                    # binding one executor per handler is not enough either, because
+                    # a handler can serve several sessions at once.
+                    _cap = int(os.environ.get("BLOOMBEE_MONO_SESSIONS", "0") or 0)
+                    _replicas = min(_cap if _cap > 0 else 2 * len(self.conn_handlers), 8)
+                    _mono_pool = build_pool(self.module_backends, inference_max_length, replicas=max(2, _replicas))
+                    for _h in self.conn_handlers:
+                        # no CUDA in handlers => the CPU worker drives executors in-process
+                        _h._mono_pool = _mono_pool
+                    logger.info(
+                        "[MONOLITHIC] %d span executor replica(s) for %d handler(s)%s",
+                        len(_mono_pool), len(self.conn_handlers),
+                        " (CPU: executors run in-process)" if _mono_pool.in_process else "",
+                    )
+                except Exception as _exc:
+                    logger.warning("[MONOLITHIC] unavailable (%s: %s); standard path only", type(_exc).__name__, _exc)
+
         self.runtime = RuntimeWithDeduplicatedPools(self.module_backends, device=None, **kwargs)
 
         dht_announcer.announce(ServerState.ONLINE)
