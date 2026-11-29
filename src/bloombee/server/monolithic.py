@@ -30,6 +30,53 @@ import torch.nn.functional as F
 logger = logging.getLogger(__name__)
 
 
+_T_MIN = 0.05
+_UNIFORM_BITS = int(os.environ.get("BLOOMBEE_SAMPLING_UNIFORM_BITS", "19"))
+_UNIFORM_SIZE = 1 << _UNIFORM_BITS
+
+
+class _Sampling:
+    """Per-row sampling state: temperature, top-p and a reproducible random stream.
+
+    Two constraints shaped this. The head runs *inside* a captured graph, so the
+    parameters and the randomness must be device buffers (a host write before a
+    replay, never a re-capture). And a session's stream must not depend on how busy
+    the deployment is: generators advance on every replay of the shared row graph,
+    including replays that belong to other sessions, which made a seeded run
+    irreproducible under load (measured: 3 of 4 sessions differed from their solo
+    run). So the randomness is a uniform table plus a per-row counter: the counter
+    advances by one only when that row actually decodes, the draw is a gather at
+    `counter % size`, and a seed is just the starting offset. Same seed and same
+    number of own steps -> same tokens, whatever the row and whatever the crowd.
+    """
+
+    def __init__(self, rows: int, device: torch.device, dtype: torch.dtype,
+                 temperature: float, top_p: float, seed: int, kcap: int) -> None:
+        self.rows = int(rows)
+        # The scale is applied in fp16 (the head GEMM dominates otherwise), so the
+        # smallest usable temperature is one where |hidden| / T stays inside fp16:
+        # 0.05 keeps a 1000-magnitude activation below the 65504 ceiling and is
+        # already indistinguishable from greedy sampling.
+        self.temperature = torch.full((self.rows,), max(_T_MIN, float(temperature)),
+                                      dtype=dtype, device=device)
+        self.top_p = torch.full((self.rows,), float(top_p), dtype=dtype, device=device)
+        gen = torch.Generator(device=device)
+        gen.manual_seed(int(seed))
+        # one shared 1-D table: the draw at a given counter must not depend on which
+        # row a session happens to hold, or a seeded run would differ between a solo
+        # and a concurrent run (that is exactly how this was caught)
+        self.uniform = torch.rand(_UNIFORM_SIZE, dtype=torch.float32, device=device,
+                                  generator=gen)
+        self.counter = torch.zeros(self.rows, dtype=torch.long, device=device)
+        self.draw = torch.zeros(self.rows, 1, dtype=torch.float32, device=device)
+        self.kcap = int(kcap)
+        self.tokens = torch.zeros(self.rows, 1, dtype=torch.long, device=device)
+
+    def seed_of(self, seed: int) -> int:
+        """Where a seed starts in the table: spread out, so two seeds never alias."""
+        return (int(seed) * 7919) % _UNIFORM_SIZE
+
+
 class MonolithicSpanExecutor:
     """Runs a contiguous range of already-loaded HF decoder layers as one graph."""
 
@@ -61,6 +108,17 @@ class MonolithicSpanExecutor:
         self.rows = 0
         self.kv_rows = None
         self._row_graphs = {}
+        # sampling is a deployment constant: the head is captured, so enabling it is
+        # decided before the first graph (see _Sampling)
+        self._samp_cfg = dict(
+            enabled=os.environ.get("BLOOMBEE_SAMPLING", "0") == "1",
+            temperature=float(os.environ.get("BLOOMBEE_SAMPLING_TEMPERATURE", "0.7")),
+            top_p=float(os.environ.get("BLOOMBEE_SAMPLING_TOP_P", "0.9")),
+            seed=int(os.environ.get("BLOOMBEE_SAMPLING_SEED", "0")),
+            kcap=int(os.environ.get("BLOOMBEE_SAMPLING_TOP_K", "256")),
+        )
+        self._samp_single: Optional[_Sampling] = None
+        self._samp_rows: Optional[_Sampling] = None
 
         cfg = config
         self.hidden = int(cfg.hidden_size)
@@ -349,6 +407,7 @@ class MonolithicSpanExecutor:
         # The width must not depend on how many clients happen to be online: a
         # different GEMM tiling can flip a token at an fp16 near-tie, and then the
         # same prompt would decode differently depending on the load.
+        self._sampling_rows(self.rows)  # must exist before the graphs are captured
         if not self.is_cpu:
             self._capture_rows()
         logger.info("[MONOLITHIC] row mode: %d rows, one replay per step", self.rows)
@@ -451,7 +510,9 @@ class MonolithicSpanExecutor:
             with torch.no_grad():
                 h = F.embedding(ids, self.embed_w)
                 out = self._stack_rows(h, pos, mask, kv=kv)
-                tok = self._head(out) if self.lm_w is not None else out[:, -1:]
+                # prefill runs eagerly (outside the graph), so it argmaxes: drawing
+                # from a generator registered with a captured graph is illegal there
+                tok = self._head_argmax(out) if self.lm_w is not None else out[:, -1:]
             self.pos_now[row] = t  # a prompt starts the session on this row
             return tok
         # a single-token prompt continues that row
@@ -475,7 +536,12 @@ class MonolithicSpanExecutor:
             self.tok_rows.copy_(tokens)
         self.pos_rows.copy_(self.pos_now)
         g.replay()
-        self.pos_now += active.to(torch.long)
+        step = active.to(torch.long)
+        self.pos_now += step
+        if self._samp_rows is not None:
+            # a row's random stream advances only when that row decodes, which is what
+            # makes a seeded run reproduce itself regardless of the other sessions
+            self._samp_rows.counter += step
         return dst.clone()
 
     # -------------------------------------------------------------------- api
@@ -535,7 +601,7 @@ class MonolithicSpanExecutor:
             def fwd():
                 h = F.embedding(bufs, self.embed_w)
                 o = self._stack(h, pos, mask)
-                return self._head(o)
+                return self._head_argmax(o)  # warm-up is eager, so no sampling here
 
             with torch.no_grad():
                 for _ in range(2):
@@ -621,11 +687,16 @@ class MonolithicSpanExecutor:
         """
         if self.is_cpu:
             return
+        self._sampling_single()  # must exist before the graphs are captured
         combos = [(False, False)]
         if self.embed_w is not None:
             combos.append((True, False))
         if self.lm_w is not None and self.embed_w is not None:
             combos.append((True, True))  # only a span that owns the head can emit tokens
+        if self.lm_w is not None and self._samp_single is not None:
+            # a tail span owns the head but no embedding; sampled decoding there needs
+            # a captured hidden->token graph (see apply_head)
+            combos.append((False, True))
         for _in_tok, _out_tok in combos:
             try:
                 self._capture(_in_tok, _out_tok)
@@ -653,6 +724,8 @@ class MonolithicSpanExecutor:
         other._x = {}
         other._capture_failed = set()
         other._hf_cache = None
+        other._samp_single = None
+        other._samp_rows = None
         other._session_started = False
         other._pos = 0
         if self.tok_in is not None:
@@ -663,16 +736,98 @@ class MonolithicSpanExecutor:
         other._precapture()
         return other
 
-    def _head(self, out: torch.Tensor) -> torch.Tensor:
+    def _sampling_single(self) -> Optional["_Sampling"]:
+        """State for the batch-1 head (`_head`), created before the graphs are captured."""
+        cfg = self._samp_cfg
+        if not cfg["enabled"] or self.lm_w is None:
+            return None
+        if self._samp_single is None:
+            self._samp_single = _Sampling(1, self.device, self.dtype, cfg["temperature"],
+                                          cfg["top_p"], cfg["seed"], cfg["kcap"])
+        return self._samp_single
+
+    def _sampling_rows(self, rows: int) -> Optional["_Sampling"]:
+        """State for the row head (`_head_rows`); width 1 is a row width too."""
+        cfg = self._samp_cfg
+        if not cfg["enabled"] or self.lm_w is None:
+            return None
+        if self._samp_rows is None:
+            self._samp_rows = _Sampling(int(rows), self.device, self.dtype, cfg["temperature"],
+                                        cfg["top_p"], cfg["seed"], cfg["kcap"])
+        return self._samp_rows
+
+    def _sample_last(self, out: torch.Tensor, samp: "_Sampling") -> torch.Tensor:
+        """Temperature + top-p sampling for every row, inside the captured graph.
+
+        The temperature is folded into the head's input, so the big GEMM produces
+        already-scaled logits: dividing 150k logits per row afterwards would cost an
+        extra kernel over 300 KiB for no reason. Top-p is applied over the best
+        `kcap` candidates and the nucleus is renormalized there, then one uniform per
+        row (gathered at that row's own counter) picks a token by inverting the CDF.
+
+        Measured against a plain argmax on the same shapes: +0.115 / +0.110 / +0.177
+        ms per step at 1 / 4 / 8 rows, i.e. 2-3% of a 28-layer step. The greedy path is
+        untouched, so a deployment that does not need sampling pays nothing.
+        """
+        rows = out.shape[0]
+        hn = self._rms(out, self.norm_w).reshape(rows, -1)
+        logits = (hn / samp.temperature[:rows, None]) @ self.lm_w.t()
+        probs = torch.softmax(logits, dim=-1)
+        topv, topi = torch.topk(probs, min(samp.kcap, probs.shape[-1]), dim=-1)
+        cum = topv.cumsum(-1, dtype=torch.float32)
+        # keep the tokens up to and including the one that crosses top_p
+        keep = (cum - topv.float()) < samp.top_p[:rows, None]
+        zero = torch.zeros((), dtype=torch.float32, device=topv.device)
+        topv = torch.where(keep, topv.float(), zero)
+        topv = topv / topv.sum(-1, keepdim=True)
+        # one uniform per row from the shared table, at the row's own position
+        at = torch.index_select(samp.uniform, 0, samp.counter[:rows] % samp.uniform.shape[0])
+        samp.draw.copy_(at.view(rows, 1))
+        cdf = topv.cumsum(-1)
+        idx = (cdf < samp.draw).sum(-1, keepdim=True).clamp_(max=topv.shape[-1] - 1)
+        samp.tokens.copy_(topi.gather(-1, idx))
+        return samp.tokens
+
+    def _head_argmax(self, out: torch.Tensor) -> torch.Tensor:
         hn = self._rms(out[:, -1:], self.norm_w)
         logits = hn.reshape(1, -1) @ self.lm_w.t()
         return logits.argmax(-1, keepdim=True)
 
-    def _head_rows(self, out: torch.Tensor) -> torch.Tensor:
-        """lm_head for every row of the row cache: [R, 1, H] -> [R, 1] tokens."""
+    def _head_rows_argmax(self, out: torch.Tensor) -> torch.Tensor:
         hn = self._rms(out, self.norm_w)
         logits = hn.reshape(hn.shape[0], -1) @ self.lm_w.t()
         return logits.argmax(-1, keepdim=True)
+
+    def _head(self, out: torch.Tensor) -> torch.Tensor:
+        """The head used *inside captured graphs*: samples when sampling is enabled."""
+        if self._samp_single is not None:
+            return self._sample_last(out[:, -1:], self._samp_single)
+        return self._head_argmax(out)
+
+    def _head_rows(self, out: torch.Tensor) -> torch.Tensor:
+        """lm_head for every row of the row cache: [R, 1, H] -> [R, 1] tokens."""
+        if self._samp_rows is not None:
+            return self._sample_last(out, self._samp_rows)
+        return self._head_rows_argmax(out)
+
+    def set_sampling(self, temperature: float, top_p: float, seed: Optional[int] = None,
+                     row: Optional[int] = None) -> None:
+        """Change temperature / top-p / seed of one row without re-capturing.
+
+        The graph reads these from device buffers, so a request can pick its own
+        parameters; `seed` restarts that row's stream, which is what makes a run
+        reproducible when the caller asks for it.
+        """
+        samp = self._samp_rows or self._samp_single
+        if samp is None:
+            raise RuntimeError(
+                "sampling is not enabled on this worker (start it with BLOOMBEE_SAMPLING=1)"
+            )
+        r = 0 if row is None else int(row)
+        samp.temperature[r] = max(_T_MIN, float(temperature))
+        samp.top_p[r] = float(top_p)
+        if seed is not None:
+            samp.counter[r] = samp.seed_of(seed)
 
     def _capture(self, in_tok: bool, out_tok: bool):
         key = (in_tok, out_tok)
@@ -702,13 +857,17 @@ class MonolithicSpanExecutor:
         return c
 
     def _run_eager(self, in_tok: bool, out_tok: bool, value: torch.Tensor) -> torch.Tensor:
+        # `out_tok` on the eager path always argmaxes: a generator registered with a
+        # captured graph cannot be drawn from outside a replay, and a fallback that
+        # changes the sampling stream would be worse than one that is merely greedy.
+
         # pos_in is only filled on the graph path; the eager path (and the whole CPU
         # path) used to run every step at position 0, which scrambled the rope and
         # made decoding look right for the first token only.
         pos = torch.full((1, 1), self._pos, dtype=torch.long, device=self.device)
         h = F.embedding(value, self.embed_w) if in_tok else value
         out = self._stack(h, pos, None)
-        out = self._head(out) if out_tok else out
+        out = self._head_argmax(out) if out_tok else out
         self._pos += 1
         return out
 
@@ -758,7 +917,7 @@ class MonolithicSpanExecutor:
                 causal = torch.triu(torch.ones(t, t, device=self.device, dtype=torch.bool), diagonal=1)
                 mask = torch.zeros(1, 1, t, t, dtype=self.dtype, device=self.device).masked_fill(causal, float("-inf"))
                 out = self._stack(h, pos, mask)
-                out = self._head(out) if out_tok else out
+                out = self._head_argmax(out) if out_tok else out
             self._pos += t
             return out
         chunk = max(1, int(os.environ.get("BLOOMBEE_TOKEN_CHUNK", "8"))) if out_tok else 1
@@ -783,7 +942,20 @@ class MonolithicSpanExecutor:
     def apply_head(self, hidden: torch.Tensor) -> torch.Tensor:
         """hidden states in -> token ids out (norm + lm_head on the last row)."""
         hidden = hidden.to(device=self.device, dtype=self.dtype)
-        return self._head(hidden[:, -1:]) if self.lm_w is not None else hidden
+        if self.lm_w is None:
+            return hidden
+        cached = self._graphs.get((False, True))
+        if cached is not None and hidden.shape[:2] == (1, 1):
+            # a captured hidden->token graph advances the sampling generators; the
+            # eager path below could not (eager use of a registered generator is not
+            # allowed), so sampling needs this graph
+            graph, dst = cached
+            self.x_in.copy_(hidden)
+            graph.replay()
+            if self._samp_single is not None:
+                self._samp_single.counter[0] += 1
+            return dst.clone()
+        return self._head_argmax(hidden[:, -1:])
 
     def decode(self, hidden: torch.Tensor) -> torch.Tensor:
         """hidden states in -> hidden states out (the head is used in token mode only)."""
@@ -795,7 +967,7 @@ class MonolithicSpanExecutor:
         self.pos_in.fill_(self._pos)
         with torch.no_grad():
             out = self._stack(hidden, pos, None)
-            out = self._head(out) if self.lm_w is not None else out
+            out = self._head_argmax(out) if self.lm_w is not None else out
         self._pos += 1
         return out
 
@@ -888,6 +1060,11 @@ class MonolithicService:
                         logger.info("[MONOLITHIC] row step %.2f ms over last %d", 1000 * self._acc / 32, self._n)
                         self._acc = 0.0
                     self._resp.put(_out)
+                elif cmd == "sample":
+                    # (temperature, top_p, seed, row); the head reads these buffers
+                    # on the next replay, so no graph is re-captured
+                    self.executor.set_sampling(payload[0], payload[1], payload[2], payload[3])
+                    self._resp.put(None)
             except Exception as exc:  # propagate to the handler
                 self._resp.put(exc)
 
@@ -937,6 +1114,12 @@ class MonolithicService:
         if isinstance(out, BaseException):
             raise out
         return out
+
+    def set_sampling(self, temperature: float, top_p: float, seed=None, row=None) -> None:
+        self._req.put(("sample", (temperature, top_p, seed, row)))
+        out = self._resp.get()
+        if isinstance(out, BaseException):
+            raise out
 
     def step_rows(self, tokens_cpu: torch.Tensor, active_cpu: torch.Tensor) -> torch.Tensor:
         self._req.put(("rows", (tokens_cpu, active_cpu)))

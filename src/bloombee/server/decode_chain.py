@@ -28,6 +28,8 @@ Frames (no protobuf envelope):
     'T' + u32 n + int64[n]                  token ids
     'H' + u32 rows + u32 dim + float32[...] hidden states
     'G' + u32 k                             generate k tokens from the last one
+    'S' + u32 flags + u32 rows + u32 max_len  greeting: what this stage can do
+    'P' + u32 T_milli + u32 p_milli + u32 seed  per-session sampling parameters
 
 A token/hidden frame with more than one element starts a new session, a
 single-element frame continues the current one.
@@ -81,6 +83,17 @@ def _encode_count(k: int) -> bytes:
     return b"G" + _U32.pack(int(k))
 
 
+def _encode_hello(sampling: bool, rows: int, max_len: int) -> bytes:
+    """Greeting: what this stage can do, so a client can tell greedy from sampled."""
+    return b"S" + _U32.pack(1 if sampling else 0) + _U32.pack(int(rows)) + _U32.pack(int(max_len))
+
+
+def _encode_sampling(temperature: float, top_p: float, seed: int) -> bytes:
+    return (b"P" + _U32.pack(int(round(max(0.0, temperature) * 1000)))
+            + _U32.pack(int(round(min(1.0, max(0.0, top_p)) * 1000)))
+            + _U32.pack(int(seed) & 0xFFFFFFFF))
+
+
 def _encode_frame(kind: str, value: torch.Tensor) -> bytes:
     return _encode_tokens(value) if kind == "T" else _encode_hidden(value)
 
@@ -94,6 +107,12 @@ async def _read_frame(reader: asyncio.StreamReader) -> Tuple[str, Any]:
     if kind == b"G":
         (k,) = _U32.unpack(await reader.readexactly(4))
         return "G", int(k)
+    if kind == b"S":  # server greeting: flags, rows, max_len
+        flags, rows, max_len = struct.unpack("!III", await reader.readexactly(12))
+        return "S", bool(flags & 1), int(rows), int(max_len)
+    if kind == b"P":  # per-session sampling: temperature, top-p (milli), seed
+        t_ms, p_ms, seed = struct.unpack("!III", await reader.readexactly(12))
+        return "P", (t_ms / 1000.0, p_ms / 1000.0, int(seed))
     if kind == b"H":
         (rows,) = _U32.unpack(await reader.readexactly(4))
         (dim,) = _U32.unpack(await reader.readexactly(4))
@@ -133,6 +152,17 @@ class ChainClient:
             self._writer.get_extra_info("socket").setsockopt(6, 1, 1)
         except Exception:
             pass
+        kind, *info = await _read_frame(self._reader)  # the stage greets first
+        if kind != "S":
+            raise RuntimeError(f"unexpected greeting {kind!r}")
+        self.info = tuple(info)
+
+    async def send_sampling(self, temperature: float, top_p: float, seed: int) -> None:
+        """Pass a session's parameters to the stage that actually decides tokens."""
+        if self._writer is None:
+            await self.connect()
+        self._writer.write(_encode_sampling(temperature, top_p, seed))
+        await self._writer.drain()
 
     async def exchange(self, kind: str, payload: torch.Tensor) -> Tuple[str, torch.Tensor]:
         """Send one frame and return whatever kind of frame the downstream sent back."""
@@ -175,6 +205,9 @@ class RowEngine:
     def active(self) -> int:
         """How many connections hold a row right now (the batch they can form)."""
         return self.rows - len(self._free)
+
+    def set_sampling(self, row: int, temperature: float, top_p: float, seed: int) -> None:
+        self.executor.set_sampling(temperature, top_p, seed, row)
 
     def acquire(self) -> Optional[int]:
         return self._free.pop() if self._free else None
@@ -249,6 +282,15 @@ class ChainStage:
         self.next_addr = next_addr
         # A standalone head stage can batch every connection into one replay.
         self.engine = engine if next_addr is None and want_head else None
+        self.max_len = int(getattr(pool.executor(0), "max_len", 0))
+        # set by the startup probe: this stage may have no head, but a later one has
+        self.downstream_sampling = False
+
+    def sampling_enabled(self) -> bool:
+        """Can this chain sample? Either here or on the stage that owns the head."""
+        executor = self.engine.executor if self.engine is not None else self.pool.executor(0)
+        local = bool(getattr(executor, "_samp_rows", None) or getattr(executor, "_samp_single", None))
+        return bool(local or (self.next_addr is not None and self.downstream_sampling))
 
     def source(self, slot: int) -> Any:
         """A GPU worker talks to its executor through the service thread."""
@@ -291,6 +333,29 @@ class _StageSession:
             self.stage.pool.release(self.slot)
             self.slot = None
 
+    async def apply_sampling(self, params) -> None:
+        """A 'P' frame: temperature / top-p / seed for this connection's own session."""
+        temperature, top_p, seed = params
+        if self.stage.next_addr is not None and not self.stage.want_head:
+            # This stage has no head: the tokens are decided further down, so the
+            # parameters belong to that stage's session (whose position, KV and step
+            # count mirror this one).
+            if self._downstream is None:
+                host, _, port = self.stage.next_addr.rpartition(":")
+                self._downstream = ChainClient(host or "127.0.0.1", int(port))
+            await self._downstream.send_sampling(temperature, top_p, seed)
+            return
+        try:
+            if self.stage.engine is not None:
+                self.stage.engine.set_sampling(self.row, temperature, top_p, seed)
+            elif self.slot is not None:
+                await self._run(self.src.set_sampling, temperature, top_p, seed)
+        except Exception as exc:
+            # a stage without sampling keeps decoding greedily; the session must
+            # survive, otherwise a client asking for a temperature would be dropped
+            logger.warning("[CHAIN] sampling not applied (%s); this worker decodes greedily",
+                           type(exc).__name__)
+
     def _reset_if_prompt(self, n: int) -> None:
         if n > 1:
             self.src.begin_session()
@@ -299,8 +364,6 @@ class _StageSession:
         return await asyncio.get_running_loop().run_in_executor(None, fn, *args)
 
     async def _to_downstream(self, hidden: torch.Tensor) -> Tuple[str, torch.Tensor]:
-        if self.stage.next_addr is None:
-            raise RuntimeError("no downstream stage configured")
         if self._downstream is None:  # one link per session: the next stage keeps its cache
             host, _, port = self.stage.next_addr.rpartition(":")
             self._downstream = ChainClient(host or "127.0.0.1", int(port))
@@ -358,9 +421,17 @@ async def serve_chain(port: int, stage: ChainStage, host: str = "0.0.0.0") -> as
         # token, so several clients can drive the same stage concurrently.
         session = _StageSession(stage, writer)
         try:
+            hello = _encode_hello(stage.sampling_enabled(),
+                                  stage.engine.rows if stage.engine is not None else len(stage.pool),
+                                  stage.max_len)
+            writer.write(hello)
+            await writer.drain()
             await session.open()
             while True:
                 kind, payload = await _read_frame(reader)
+                if kind == "P":  # parameters only, no answer
+                    await session.apply_sampling(payload)
+                    continue
                 if kind == "G":  # generate k tokens without asking the client
                     if session.last is None:
                         raise RuntimeError("'G' frame without a previous token")
@@ -390,6 +461,27 @@ async def serve_chain(port: int, stage: ChainStage, host: str = "0.0.0.0") -> as
     return await asyncio.start_server(handle, host, port, reuse_address=True)
 
 
+async def _probe_downstream(stage: "ChainStage", attempts: int = 60, delay: float = 1.0) -> None:
+    """Ask the next stage what it can do, so this stage can answer clients honestly.
+
+    The greeting is written before a row is taken, so a probe costs the next stage
+    nothing but a connection: it reads the header and disconnects.
+    """
+    host, _, port = stage.next_addr.rpartition(":")
+    for _ in range(attempts):
+        probe = ChainClient(host or "127.0.0.1", int(port))
+        try:
+            await probe.connect(timeout=2.0)
+            stage.downstream_sampling = bool(probe.info[0])
+            await probe.close()
+            logger.info("[CHAIN] downstream %s: sampling=%s", stage.next_addr,
+                        stage.downstream_sampling)
+            return
+        except Exception:
+            await asyncio.sleep(delay)
+    logger.warning("[CHAIN] downstream %s did not answer; assuming greedy", stage.next_addr)
+
+
 def start_chain_thread(
     port: int,
     pool: Any,
@@ -405,6 +497,8 @@ def start_chain_thread(
     def _main() -> None:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
+        if stage.next_addr is not None:
+            loop.run_until_complete(_probe_downstream(stage))
         server = loop.run_until_complete(serve_chain(port, stage, host))
         logger.info(
             "[CHAIN] listening on %s:%d embed=%s head=%s next=%s replicas=%d",
@@ -439,6 +533,16 @@ class ChainSession:
         self._host, self._port = host, port
         self._reader: Optional[asyncio.StreamReader] = None
         self._writer: Optional[asyncio.StreamWriter] = None
+        self.sampling = False
+        self.rows = 0
+        self.max_len = 0
+
+    async def set_sampling(self, temperature: float, top_p: float, seed: int = 0) -> None:
+        """Ask this stage for temperature / top-p / seed on the session's own row."""
+        if self._writer is None:
+            await self.connect()
+        self._writer.write(_encode_sampling(temperature, top_p, seed))
+        await self._writer.drain()
 
     async def connect(self, timeout: float = 10.0) -> None:
         self._reader, self._writer = await asyncio.wait_for(
@@ -448,6 +552,10 @@ class ChainSession:
             self._writer.get_extra_info("socket").setsockopt(6, 1, 1)
         except Exception:
             pass
+        kind, *info = await _read_frame(self._reader)  # greeting: sampling, rows, max_len
+        if kind != "S":
+            raise RuntimeError(f"unexpected greeting {kind!r}")
+        self.sampling, self.rows, self.max_len = info
 
     async def send(self, ids: torch.Tensor) -> torch.Tensor:
         if self._writer is None:

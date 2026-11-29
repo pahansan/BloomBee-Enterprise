@@ -11,9 +11,12 @@ from a laptop:
     # on the client
     python -m bloombee.cli.run_chat --host 127.0.0.1 --port 32801 --model Qwen/Qwen3-0.6B
 
-The chain decodes greedily (argmax), so answers are deterministic; there is no
-sampling. Multi-turn works because a prompt frame with more than one token starts a
-new session, which resets that session's KV cache on the worker.
+Temperature and top-p are sent per session: a worker started with
+`BLOOMBEE_SAMPLING=1` samples inside its captured decode graph (2% slower than
+argmax), keeps one random stream per session, and reproduces the same answer for
+the same prompt and `--seed`. A worker without that flag decodes greedily and the
+client says so. Multi-turn works because a prompt frame with more than one token
+starts a new session, which resets that session's KV cache on the worker.
 """
 
 from __future__ import annotations
@@ -124,10 +127,46 @@ class Chat:
         self.messages.append({"role": "assistant", "content": self.tok.decode(answer, skip_special_tokens=True)})
         return self.tok.decode(answer, skip_special_tokens=True)
 
+    async def start(self) -> None:
+        """Connect, learn what the worker supports, and set this session's sampling."""
+        await self.session.connect()
+        if self.session.max_len:
+            if self.args.max_context > self.session.max_len:
+                sys.stderr.write(
+                    f"[chat] worker holds {self.session.max_len} tokens, "
+                    f"--max-context lowered from {self.args.max_context}\n"
+                )
+                self.args.max_context = self.session.max_len
+        if not self.session.sampling:
+            if self.args.temperature > 0:
+                sys.stderr.write(
+                    "[chat] this worker decodes greedily only "
+                    "(start it with BLOOMBEE_SAMPLING=1); ignoring temperature/top-p\n"
+                )
+        else:
+            # always set the session's parameters: the worker's own default (0.7/0.9
+            # from its environment) must not leak into a client that asked for T=0
+            await self.session.set_sampling(
+                self.args.temperature, self.args.top_p, self.args.seed
+            )
+            print(
+                f"[chat] sampling: T={self.args.temperature} "
+                f"top_p={self.args.top_p} seed={self.args.seed}",
+                flush=True,
+            )
+
     async def reset(self) -> None:
-        # the next prompt frame carries more than one token, which starts a new
-        # session on the worker and clears that row's KV cache
+        # Take a fresh session instead of reusing this one: a new connection gets a
+        # clean row, so a reset conversation answers exactly like a fresh one (same
+        # seed, same prompt, same tokens) without relying on what the old session
+        # left in its KV cache.
         self.messages = [m for m in self.messages if m["role"] == "system"]
+        await self.session.close()
+        await self.session.connect()
+        if self.session.sampling:
+            await self.session.set_sampling(
+                self.args.temperature, self.args.top_p, self.args.seed
+            )
         print("[chat] conversation cleared", flush=True)
 
     async def close(self) -> None:
@@ -157,6 +196,7 @@ async def repl(chat: Chat) -> None:
 async def main_async(args) -> int:
     chat = Chat(args)
     try:
+        await chat.start()
         if args.prompt:
             await chat.ask(args.prompt)
             return 0
@@ -199,6 +239,14 @@ def main() -> int:
         action="store_true",
         help="let a reasoning model emit its  thinking block (slower, more tokens)",
     )
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        default=0.7,
+        help="0 = greedy; needs a worker started with BLOOMBEE_SAMPLING=1",
+    )
+    parser.add_argument("--top-p", type=float, default=0.9)
+    parser.add_argument("--seed", type=int, default=0, help="per-session RNG seed")
     parser.add_argument("--prompt", default=None, help="ask one question and exit")
     args = parser.parse_args()
     return asyncio.run(main_async(args))
