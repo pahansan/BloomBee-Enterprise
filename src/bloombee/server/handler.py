@@ -25,6 +25,7 @@ from hivemind.utils.logging import get_logger
 from hivemind.utils.streaming import split_for_streaming
 
 import bloombee
+from bloombee.constants import UNSUPPORTED_REQUEST
 from bloombee.data_structures import CHAIN_DELIMITER, UID_DELIMITER, Handle, ModuleUID
 from bloombee.server.backend import TransformerBackend
 from bloombee.server.memory_cache import AllocationFailed
@@ -259,6 +260,10 @@ class TransformerConnectionHandler(ConnectionHandler):
         self._p2p_max_msg_size = p2p_max_msg_size or get_default_p2p_max_msg_size()
         # [MONOLITHIC] opt-in fast path: execute the whole owned span as one captured graph
         self._monolithic_disabled = os.environ.get("BLOOMBEE_MONOLITHIC", "0") != "1"
+        # [FAST-ONLY] With a built fast path, a request it cannot serve is an error,
+        # not a silent 13-18x slowdown (see _reject_unsupported). BLOOMBEE_FAST_ONLY=0
+        # restores the old fallback; the default is on.
+        self._fast_only = os.environ.get("BLOOMBEE_FAST_ONLY", "1") == "1"
         # [MBPIPE] Cross-stage pipeline tracking (immediate mode pushes straight
         # into the session queue; only counters are kept per (session_id, step_id))
         # Key: (session_id, step_id) -> expected number of micro-batches
@@ -933,18 +938,30 @@ class TransformerConnectionHandler(ConnectionHandler):
                     # response bookkeeping for both.
                     _req_batch = request.tensors[0].size[0] if request.tensors else 1
                     mono, mono_slot = None, None
-                    if not (
-                        metadata.get("is_spec_dec")
-                        or metadata.get("need_pruning")
-                        or metadata.get("tree_attention_mask") is not None
-                        or _req_batch > 1  # graph buffers are batch-1; batching stays on the standard path
-                    ):
+                    # Why the fast path cannot serve this request, if it cannot. These
+                    # are the same guards as before; on a fast-only worker they turn
+                    # into an error instead of a silent drop to the standard path.
+                    _unsupported = None
+                    if metadata.get("is_spec_dec"):
+                        _unsupported = "speculative decoding"
+                    elif metadata.get("need_pruning"):
+                        _unsupported = "pruning"
+                    elif metadata.get("tree_attention_mask") is not None:
+                        _unsupported = "tree attention"
+                    elif _req_batch > 1:  # graph buffers are batch-1
+                        _unsupported = f"request batch>1 (got {_req_batch})"
+                    else:
                         mono = self._get_monolithic_pool(requested_uids)
                         if mono is not None:
-                            # One replica per concurrent session; no free replica => slow path.
                             mono_slot = mono.acquire()
                             if mono_slot is None:
                                 mono = None
+                                _unsupported = "a request while every executor replica is busy"
+                        elif getattr(self, "_mono_pool", None) is not None:
+                            # The pool exists, but it cannot serve this layer range.
+                            _unsupported = "a layer range other than this worker's span"
+                    if _unsupported is not None:
+                        self._reject_unsupported(_unsupported)
                     _normal_iter = iterate_rpc_inference(
                         requested_uids=requested_uids,
                         requested_backends=requested_backends,
@@ -1220,13 +1237,37 @@ class TransformerConnectionHandler(ConnectionHandler):
                 logger.exception(e)
 
     # ------------------------------------------------------------------ monolithic
+    def _reject_unsupported(self, reason: str) -> None:
+        """Fast-only: refuse what the fast path cannot serve, instead of going slow.
+
+        The worker was started to run captured graphs; the standard path is 13-18x
+        slower (31.8-35 tok/s against 445 at four clients), so a silent fallback is
+        indistinguishable from a broken worker. Raising here propagates out of
+        rpc_inference, and hivemind sends it to the caller as P2PHandlerError with
+        this text, so the client fails fast instead of waiting for tokens that would
+        dribble in.
+        """
+        if not self._fast_only or getattr(self, "_mono_pool", None) is None:
+            return  # no fast path on this worker at all: the standard path is all it has
+        raise RuntimeError(
+            f"{UNSUPPORTED_REQUEST}: this worker runs fast-only (BLOOMBEE_FAST_ONLY=1): "
+            f"it cannot serve {reason}; "
+            "send one session per connection (batch=1, one step at a time), or run the "
+            "worker with BLOOMBEE_FAST_ONLY=0 if it must accept this request"
+        )
+
     def _get_monolithic_pool(self, requested_uids):
         """Return the replica pool, or None if this worker cannot use the fast path."""
         if self._monolithic_disabled:
             return None
         pool = getattr(self, "_mono_pool", None)
-        if pool is None or len(requested_uids) != len(self.module_backends):
-            self._monolithic_disabled = True
+        if pool is None:
+            self._monolithic_disabled = True  # no fast path on this worker at all
+            return None
+        if len(requested_uids) != len(self.module_backends):
+            # A request for part of this worker's span: the pooled executors own the
+            # whole span, so only the standard path can serve it. Not sticky -- one
+            # such request must not cost every later session its fast path.
             return None
         return pool
 

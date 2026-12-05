@@ -87,7 +87,6 @@ class MonolithicSpanExecutor:
         dtype: torch.dtype = torch.float16,
         max_len: int = 2048,
         device: str = "cuda",
-        max_batch: int = 8,
         start_layer: int = 0,
     ) -> None:
         self.config = config
@@ -95,7 +94,6 @@ class MonolithicSpanExecutor:
         self.max_len = int(max_len)
         self.device = torch.device(device)
         self.is_cpu = self.device.type == "cpu"
-        self.max_batch = int(max_batch)
         self.start_layer = int(start_layer)
         self.end_layer = self.start_layer + len(blocks)
         self.embed_w = None
@@ -145,7 +143,7 @@ class MonolithicSpanExecutor:
         self._graphs: Dict[int, Tuple[torch.cuda.CUDAGraph, torch.Tensor]] = {}
         self._capture_failed = set()
         self._prefill_graphs: Dict[int, Tuple] = {}
-        self._x: Dict[int, torch.Tensor] = {}
+        self._x: Optional[torch.Tensor] = None
         logger.info(
             "[MONOLITHIC] span %d:%d ready (%d layers, dtype=%s, max_len=%d)",
             self.start_layer, self.end_layer, len(blocks), dtype, self.max_len,
@@ -568,13 +566,20 @@ class MonolithicSpanExecutor:
         self._pos = start + t
         return out
 
-    def _graph(self, batch: int) -> Tuple[torch.cuda.CUDAGraph, torch.Tensor]:
-        cached = self._graphs.get(batch)
+    def _graph(self) -> Tuple[torch.cuda.CUDAGraph, torch.Tensor]:
+        """The hidden-states decode graph: one token, one session, fixed buffers.
+
+        The batch dimension is 1 by construction. Sessions that arrive together are
+        served by the row engine (one KV row each, one replay), not by widening this
+        graph: a different width changes the GEMM tiling and can flip a token at an
+        fp16 near-tie, and every extra copy of the weights costs VRAM.
+        """
+        cached = self._graphs.get(1)
         if cached is not None:
             return cached
-        x = torch.zeros(batch, 1, self.hidden, dtype=self.dtype, device=self.device)
-        out = torch.zeros(batch, 1, self.hidden, dtype=self.dtype, device=self.device)
-        pos = self.pos_in.reshape(1, 1).expand(batch, 1)
+        x = torch.zeros(1, 1, self.hidden, dtype=self.dtype, device=self.device)
+        out = torch.zeros(1, 1, self.hidden, dtype=self.dtype, device=self.device)
+        pos = self.pos_in.reshape(1, 1)
         with torch.no_grad():
             for _ in range(3):
                 out.copy_(self._stack(x, pos))
@@ -582,10 +587,10 @@ class MonolithicSpanExecutor:
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, pool=torch.cuda.graph_pool_handle()):
                 out.copy_(self._stack(x, pos))
-        self._x[batch] = x
-        self._graphs[batch] = (graph, out)
-        logger.info("[MONOLITHIC] captured decode graph for batch=%d", batch)
-        return self._graphs[batch]
+        self._x = x
+        self._graphs[1] = (graph, out)
+        logger.info("[MONOLITHIC] captured decode graph")
+        return self._graphs[1]
 
     def _prefill_graph(self, ids: torch.Tensor) -> torch.Tensor:
         """Prompt of a fixed length: one graph replay instead of an eager forward."""
@@ -619,18 +624,13 @@ class MonolithicSpanExecutor:
         return out.clone()
 
     def decode(self, hidden: torch.Tensor) -> torch.Tensor:
-        b = hidden.shape[0]
+        """One token of one session; the graph buffers are batch-1 by construction."""
         self.pos_in.fill_(self._pos)
-        if b <= self.max_batch:
-            graph, out = self._graph(b)
-            self._x[b].copy_(hidden)
-            graph.replay()
-            self._pos += 1
-            return out.clone()
-        pos = torch.full((b, 1), self._pos, dtype=torch.long, device=self.device)
-        res = self._stack(hidden, pos)
+        graph, out = self._graph()
+        self._x.copy_(hidden)
+        graph.replay()
         self._pos += 1
-        return res
+        return out.clone()
 
     def __call__(self, hidden: torch.Tensor) -> torch.Tensor:
         hidden = hidden.to(device=self.device, dtype=self.dtype)
@@ -653,12 +653,19 @@ class MonolithicSpanExecutor:
         self.norm_w = None
         m = AutoModelForCausalLM.from_pretrained(model_name, dtype=self.dtype)
         with torch.no_grad():
-            if want_embed:
-                self.embed_w = m.get_input_embeddings().weight.detach().to(self.device, self.dtype).contiguous()
+            in_w = m.get_input_embeddings().weight.detach() if want_embed else None
+            out_w = m.get_output_embeddings().weight.detach() if want_head else None
+            # With tie_word_embeddings (Qwen3, Llama, ...) both names are the same
+            # tensor, so copying the device copy twice spent 0.62 GiB on a 1.7B span
+            # and ~2.5 GB on a 60B-class one. Same values, one buffer.
+            tied = in_w is not None and out_w is not None and in_w.data_ptr() == out_w.data_ptr()
+            if in_w is not None:
+                self.embed_w = in_w.to(self.device, self.dtype).contiguous()
+            if out_w is not None:
+                self.lm_w = self.embed_w if tied else out_w.to(self.device, self.dtype).contiguous()
             if want_head:
-                self.lm_w = m.get_output_embeddings().weight.detach().to(self.device, self.dtype).contiguous()
                 self.norm_w = m.model.norm.weight.detach().to(self.device, self.dtype).contiguous()
-        del m
+        del m, in_w, out_w
         torch.cuda.empty_cache()
         self.tok_in = torch.zeros(1, 1, dtype=torch.long, device=self.device)
         self.out_tok = torch.zeros(1, 1, dtype=torch.long, device=self.device)
@@ -721,7 +728,7 @@ class MonolithicSpanExecutor:
         other._allocate(self.n_layers)
         other._graphs = {}
         other._prefill_graphs = {}
-        other._x = {}
+        other._x = None
         other._capture_failed = set()
         other._hf_cache = None
         other._samp_single = None
