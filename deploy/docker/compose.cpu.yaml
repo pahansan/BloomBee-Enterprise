@@ -1,0 +1,106 @@
+name: bloombee-deploy-cpu
+
+x-image: &image
+  image: ${BLOOMBEE_DEPLOY_IMAGE:-bloombee:0.1.0-cpu}
+  pull_policy: never
+
+x-offline-cpu: &offline-cpu
+  HF_HUB_OFFLINE: '1'
+  TRANSFORMERS_OFFLINE: '1'
+  OMP_NUM_THREADS: '2'
+  MKL_NUM_THREADS: '2'
+
+services:
+  model-cache:
+    <<: *image
+    volumes:
+      - model-cache:/opt/hf
+      - ./prepare_cpu_model.py:/opt/bloombee/prepare_cpu_model.py:ro
+    command: [python, prepare_cpu_model.py, '${BLOOMBEE_MODEL:-Qwen/Qwen3-0.6B}']
+
+  bootstrap:
+    <<: *image
+    networks: [runtime]
+    mem_limit: 1g
+    volumes:
+      - bootstrap-state:/state
+    command:
+      - python
+      - -m
+      - bloombee.cli.run_dht
+      - --host_maddrs
+      - /ip4/0.0.0.0/tcp/31340
+      - --identity_path
+      - /state/bootstrap.id
+      - --no_relay
+      - --refresh_period
+      - '10'
+
+  worker:
+    <<: *image
+    networks: [runtime]
+    cpus: 2
+    mem_limit: 5g
+    shm_size: 2g
+    volumes:
+      - model-cache:/opt/hf
+    environment:
+      <<: *offline-cpu
+      BLOOMBEE_ENABLE_ASYNC_KV_TRANSFER: '0'
+      BLOOMBEE_ENABLE_MICROBATCH_PIPELINE: '0'
+      BLOOMBEE_COPY_BUFFER_MB: '64'
+    command:
+      - python
+      - -m
+      - bloombee.cli.run_server
+      - '${BLOOMBEE_MODEL:-Qwen/Qwen3-0.6B}'
+      - --initial_peers
+      - '${BLOOMBEE_BOOTSTRAP:-/dns4/bootstrap/tcp/31340}'
+      - --dht_prefix
+      - '${BLOOMBEE_DHT_PREFIX:-Qwen/Qwen3-0-6B}'
+      - --block_indices
+      - '0:28'
+      - --host_maddrs
+      - /ip4/0.0.0.0/tcp/31341
+      - --device
+      - '${BLOOMBEE_WORKER_DEVICE:-cpu}'
+      - --torch_dtype
+      - '${BLOOMBEE_WORKER_DTYPE:-float32}'
+      - --cache_dir
+      - /opt/hf/hub
+      - --num_handlers
+      - '1'
+      - --batch_size
+      - '1'
+      - --max_batch_size
+      - '${BLOOMBEE_CACHE_TOKENS:-256}'
+      - --inference_max_length
+      - '${BLOOMBEE_CACHE_TOKENS:-256}'
+      - --attn_cache_tokens
+      - '${BLOOMBEE_CACHE_TOKENS:-256}'
+      - --update_period
+      - '15'
+      - --expiration
+      - '60'
+      - --throughput
+      - '1.0'
+      - --no_auto_relay
+
+  client:
+    <<: *image
+    networks: [runtime]
+    cpus: 2
+    volumes:
+      - model-cache:/opt/hf:ro
+    environment:
+      <<: *offline-cpu
+      BLOOMBEE_MAX_RETRIES: '2'
+    profiles: [client]
+
+networks:
+  runtime:
+    internal: true
+
+volumes:
+  model-cache:
+  bootstrap-state:

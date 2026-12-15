@@ -3,6 +3,55 @@
 Code only — weights are a runtime mount (`-v /srv/hf:/opt/hf`). One image serves
 bootstrap, worker and client; a node loads only the shards behind its `--block_indices`.
 
+## Local CPU quick start
+
+With Docker and Docker Compose running, run from the repository root:
+
+```bash
+./deploy/docker/run.sh --cpu up
+```
+
+This builds the CPU image if it is missing, prepares `Qwen/Qwen3-0.6B` in a
+Docker volume, and starts a bootstrap and a worker serving all 28 layers. The
+script waits for the layers to become available and prints a test response.
+Allow time and network access for the first image build and the roughly 1.5 GB
+model download. Later starts reuse the image and cached weights. The bootstrap,
+worker, and client communicate on an internal Docker network.
+
+```bash
+./deploy/docker/run.sh --cpu ask "Say hello in one sentence."
+./deploy/docker/run.sh --cpu status
+./deploy/docker/run.sh --cpu logs worker
+./deploy/docker/run.sh --cpu down
+```
+
+`down` stops the services and keeps the model and bootstrap identity in their
+Docker volumes. An `up` after `down` reuses both volumes.
+Run `./deploy/docker/run.sh` to see the available commands.
+
+## Local NVIDIA GPU quick start
+
+On a Linux host with Docker Compose, an NVIDIA GPU with native BF16 support,
+a CUDA 12.8-compatible driver, and the NVIDIA Container Toolkit configured for
+Docker, run from the repository root:
+
+```bash
+./deploy/docker/run.sh --gpu up
+```
+
+The command builds the `cu128` image if needed, runs a CUDA check, and starts
+the same single-host deployment. The worker serves all 28 layers on one GPU
+in BF16 while the bootstrap and test client run on the CPU. On success the
+command prints `CUDA ready on ...` and a test response. This deployment has its
+own Compose project and model cache, which it reuses between GPU runs.
+
+```bash
+./deploy/docker/run.sh --gpu ask "Say hello in one sentence."
+./deploy/docker/run.sh --gpu status
+./deploy/docker/run.sh --gpu logs worker
+./deploy/docker/run.sh --gpu down
+```
+
 ## Build
 
 ```bash
