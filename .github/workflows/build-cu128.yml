@@ -1,0 +1,22 @@
+name: CUDA Docker build
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  cu128-amd64:
+    name: Build cu128 (linux/amd64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Build CUDA image
+        run: ./deploy/docker/build.sh cu128 --platform linux/amd64

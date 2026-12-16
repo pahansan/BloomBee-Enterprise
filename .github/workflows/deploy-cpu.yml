@@ -1,0 +1,41 @@
+name: CPU Docker deployment
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  cpu-amd64:
+    name: CPU Compose (linux/amd64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Build CPU image
+        id: build
+        run: ./deploy/docker/build.sh cpu --platform linux/amd64
+
+      - name: Start Compose and verify model response
+        shell: bash
+        run: |
+          output="$RUNNER_TEMP/bloombee-cpu.log"
+          ./deploy/docker/run.sh --cpu up | tee "$output"
+          if ! sed -n 's/^BloomBee is ready\. Test response: //p' "$output" | grep -iw Paris; then
+            echo '::error::Expected the model to answer Paris in the startup probe.'
+            exit 1
+          fi
+
+      - name: Show Compose logs on failure
+        if: failure() && steps.build.outcome == 'success'
+        run: ./deploy/docker/run.sh --cpu logs
+
+      - name: Stop Compose
+        if: always() && steps.build.outcome == 'success'
+        run: ./deploy/docker/run.sh --cpu down
