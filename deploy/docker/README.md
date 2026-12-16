@@ -122,20 +122,31 @@ docker run --rm --gpus all --network host -v /srv/hf:/opt/hf bloombee:0.1.0-cu12
 
 ## Publish
 
-TODO: Add CI/CD instead of manual building and publishing.
+Push a Git tag such as `v0.1.0` to run the release workflow:
 
 ```bash
-docker tag bloombee:0.1.0-cu128 ghcr.io/tobusoo/bloombee:0.1.0-cu128
-docker push ghcr.io/tobusoo/bloombee:0.1.0-cu128
-docker inspect -f '{{index .RepoDigests 0}}' ghcr.io/tobusoo/bloombee:0.1.0-cu128   # @sha256:…
+git tag v0.1.0
+git push origin v0.1.0
+```
 
-# on a node:
-docker pull ghcr.io/tobusoo/bloombee:0.1.0-cu128
+GitHub Actions runs the unit tests, both CPU Compose checks, and the CUDA
+build check on the tagged commit before publishing. The workflow adds
+`-cpu` and `-cu128` to the Git tag and publishes to the repository's GHCR
+namespace. The CPU tag contains `linux/amd64` and `linux/arm64`. The
+`cu128` tag contains `linux/amd64`.
+
+GHCR creates new packages as private. Pulls require package access until a
+package owner makes the package public.
+[GitHub Container Registry documentation](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#pushing-container-images)
+
+```bash
+docker pull ghcr.io/pahansan/bloombee-enterprise:v0.1.0-cpu
+docker pull ghcr.io/pahansan/bloombee-enterprise:v0.1.0-cu128
 ```
 
 ## GPUs
 
 ```bash
-docker run --rm --gpus all ghcr.io/tobusoo/bloombee:0.1.0-cu128 python -c \
+docker run --rm --gpus all ghcr.io/pahansan/bloombee-enterprise:v0.1.0-cu128 python -c \
  "import torch;print(torch.cuda.get_device_name(0), torch.cuda.get_device_capability(0), torch.cuda.is_bf16_supported())"
 ```

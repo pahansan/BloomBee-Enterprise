@@ -4,6 +4,7 @@
 #   ./build.sh cu128          # ~7.7 GB on disk (~4.2 GB pushed)
 #   ./build.sh cu126          # fallback for older drivers (torch 2.7.1, same kernels)
 # Extra args are forwarded to `docker build`.
+# PUSH_BY_DIGEST_TO selects a registry repository for a Buildx push without a tag.
 set -euo pipefail
 
 MODE="${1:-cpu}"
@@ -28,12 +29,20 @@ if [[ "${DRY_RUN:-0}" == "1" ]]; then
   echo "image: $IMAGE"; echo "torch: $TORCH_SPEC"; echo "revision: $GIT_SHA"; exit 0
 fi
 
-DOCKER_BUILDKIT=1 docker build --progress=plain \
-  -f "$ROOT/deploy/docker/Dockerfile" \
-  --build-arg TORCH_INDEX="$TORCH_INDEX" \
-  --build-arg TORCH_SPEC="$TORCH_SPEC" \
-  --build-arg GIT_SHA="$GIT_SHA" \
-  --build-arg BLOOMBEE_VERSION="$VERSION" \
-  -t "$IMAGE" "$@" "$ROOT"
+build_args=(
+  --progress=plain
+  -f "$ROOT/deploy/docker/Dockerfile"
+  --build-arg TORCH_INDEX="$TORCH_INDEX"
+  --build-arg TORCH_SPEC="$TORCH_SPEC"
+  --build-arg GIT_SHA="$GIT_SHA"
+  --build-arg BLOOMBEE_VERSION="$VERSION"
+)
 
-docker image inspect -f "image {{.Id}}  revision=${GIT_SHA}  size={{.Size}}" "$IMAGE"
+if [[ -n "${PUSH_BY_DIGEST_TO:-}" ]]; then
+  docker buildx build "${build_args[@]}" \
+    --output "type=image,name=$PUSH_BY_DIGEST_TO,name-canonical=true,push=true,push-by-digest=true" \
+    "$@" "$ROOT"
+else
+  DOCKER_BUILDKIT=1 docker build "${build_args[@]}" -t "$IMAGE" "$@" "$ROOT"
+  docker image inspect -f "image {{.Id}}  revision=${GIT_SHA}  size={{.Size}}" "$IMAGE"
+fi
