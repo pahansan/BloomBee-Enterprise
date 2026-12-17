@@ -472,6 +472,11 @@ accordingly.
 
 The 2026-12-17 experiment data, including the base microbatch sweep and the failed
 larger-width runs, is in `experiments/2026-12-17-fastpath/FAST_PATH_2PC_WIN.md`.
-Correctness was checked with `match_solo=true` on 2 PCs at N=16 with the compressed
-batched link (`row2_batchlink_check_n16_ml96_comp`). The VPN is shared and noisy; run
-your own repeat before presenting absolute numbers.
+Correctness was re-checked on the final commit `87ee4a7` on 2 PCs at N=16 with the
+compressed batched link: `match_solo` was true for all 16 sessions
+(`experiments/2026-12-17-fastpath/verify_final_n16/`), and the worker logs show
+`batched_link=True` and 16-row row mode. An earlier check run is
+`row2_batchlink_check_n16_ml96_comp`. The nine tests in
+`tests/test_distributed_row_engine.py` include a bit-exact fp16/fp32 round-trip of
+compressed batch frames. The VPN is shared and noisy; run your own repeat before
+presenting absolute numbers.
