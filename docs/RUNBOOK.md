@@ -102,7 +102,7 @@ Environment:
 | `BLOOMBEE_FAST_ONLY` | `1` (default) | the worker keeps only the packed copy of the weights (+560 MiB free on 0.6B, +1792 MiB on 1.7B) and **refuses** requests the fast path cannot serve instead of silently running them 15x slower |
 | `BLOOMBEE_CHAIN_LISTEN` | `0.0.0.0:32801` | starts the chain listener; without it the client-side loop stays in the client |
 | `BLOOMBEE_CHAIN_BATCH` | number of expected concurrent sessions | the replay width / number of KV rows. `1` disables the row engine (one session at a time per replica); more than you will ever connect is wasted KV |
-| `BLOOMBEE_MONO_SESSIONS` | same number, or omit | how many executor replicas exist: one per RPC session, and one per chain connection when the width is 1. Default `min(2 * --num_handlers, 8)`; each replica carries its own full KV cache |
+| `BLOOMBEE_MONO_SESSIONS` | same number, or omit | how many executor replicas exist: one per RPC session, and one per chain connection when the width is 1. Default `2 * --num_handlers`; there is no fixed upper clamp, so raising it is limited only by the KV budget/VRAM. Each replica carries its own full KV cache |
 | `BLOOMBEE_SAMPLING` | `0` | `0` = greedy (argmax). `1` samples temperature/top-p inside the captured graph, ~2-3% slower |
 | `BLOOMBEE_CHAIN_BATCH_WINDOW_MS` | `1.0` (default) | how long a replay waits for the other connected sessions to submit their token. Only paid when several sessions are connected |
 | `BLOOMBEE_CHAIN_ADMISSION_TIMEOUT` | `5` (default) | seconds a connection waits for a free replica when the row engine is off |
