@@ -959,7 +959,7 @@ class ModuleContainer(threading.Thread):
                     # binding one executor per handler is not enough either, because
                     # a handler can serve several sessions at once.
                     _cap = int(os.environ.get("BLOOMBEE_MONO_SESSIONS", "0") or 0)
-                    _replicas = min(_cap if _cap > 0 else 2 * len(self.conn_handlers), 8)
+                    _replicas = _cap if _cap > 0 else 2 * len(self.conn_handlers)
                     _mono_pool = build_pool(self.module_backends, inference_max_length, replicas=max(2, _replicas))
                     for _h in self.conn_handlers:
                         # no CUDA in handlers => the CPU worker drives executors in-process
