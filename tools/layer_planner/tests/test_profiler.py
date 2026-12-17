@@ -7,8 +7,15 @@ import threading
 import unittest
 from pathlib import Path
 
-from layer_planner.profiler.calibration import _span_plan
+from layer_planner.profiler.calibration import (
+    CalibrationOptions,
+    LayerCalibrator,
+    _safe_dht_prefix,
+    _span_plan,
+)
 from layer_planner.profiler.collector import (
+    CommandResult,
+    NodeTarget,
     normalize_profile_name,
     parse_marked_json,
     read_node_targets,
@@ -159,6 +166,130 @@ class CalibrationPlanTests(unittest.TestCase):
         self.assertEqual(method, "two_long")
         self.assertEqual(kinds, {"kind_a": "sliding", "kind_b": "full"})
         self.assertEqual(spans, [(1, 5), (1, 6), (2, 7)])
+
+    def test_one_kind_widens_spans_when_vram_allows(self) -> None:
+        layers = [{"kind": "full"} for _ in range(28)]
+        method, index, spans, kinds = _span_plan(layers, max_span=12)
+        self.assertEqual(method, "one_pair")
+        self.assertEqual(index, 1)
+        self.assertEqual(spans, [(1, 5), (1, 13)])
+        self.assertEqual(kinds, {"kind_a": "full"})
+        method, _, spans, _ = _span_plan(layers)
+        self.assertEqual(method, "one_long")
+        self.assertEqual(spans, [(1, 5), (1, 6)])
+
+    def test_one_pair_measurement_recovers_slope_and_overhead(self) -> None:
+        model = {
+            "hidden_size": 8,
+            "layers": [
+                {"kind": "full", "weight_bytes": 8, "kv_bytes_per_token": 8}
+                for _ in range(28)
+            ],
+        }
+
+        class FakeCalibrator(LayerCalibrator):
+            def _measure_span(self, start, end, *, step_kind="H", extra_env=None):
+                n = end - start
+                if n == 1 and start == 27:
+                    return 2.0 if extra_env else 5.0
+                return 2.0 + 0.3 * n
+
+        options = CalibrationOptions(
+            image="img", worker_model="model", source_dir=None,
+            model_cache_mount="/hf", model_cache_target="/opt/hf",
+            chain_port=32911, dht_port=31361,
+        )
+        calibrator = FakeCalibrator(
+            executor=None, probe_client_path=Path("unused"),
+            target=NodeTarget(id="local", host="127.0.0.1", local=True),
+            model=model, context_length=512, options=options, vram_mb=8192,
+        )
+        measured = calibrator.measure()
+        self.assertAlmostEqual(measured["layer_ms"]["full"], 0.3)
+        self.assertAlmostEqual(measured["stage_overhead_ms"], 2.0)
+        self.assertAlmostEqual(measured["head_ms"], 3.0)
+        self.assertEqual(calibrator._extended_span_limit(), 12)
+
+    def test_wide_spans_are_limited_on_large_layers(self) -> None:
+        model = {
+            "hidden_size": 8,
+            "layers": [
+                {"kind": "full", "weight_bytes": 900_000_000,
+                 "kv_bytes_per_token": 32768}
+                for _ in range(28)
+            ],
+        }
+        options = CalibrationOptions(
+            image="img", worker_model="model", source_dir=None,
+            model_cache_mount="/hf", model_cache_target="/opt/hf",
+            chain_port=32911, dht_port=31361,
+        )
+        calibrator = LayerCalibrator(
+            executor=None, probe_client_path=Path("unused"),
+            target=NodeTarget(id="local", host="127.0.0.1", local=True),
+            model=model, context_length=2048, options=options, vram_mb=8192,
+        )
+        self.assertLess(calibrator._extended_span_limit(), 6)
+
+
+class CalibrationTransportTests(unittest.TestCase):
+    def test_ip_node_ids_produce_valid_dht_prefix(self) -> None:
+        prefix = _safe_dht_prefix("lpcal-10.2.90.89-1-5-1")
+        self.assertEqual(prefix, "lpcal10_2_90_89151")
+        self.assertNotIn(".", prefix)
+        self.assertNotIn(" ", prefix)
+
+    def test_remote_probe_is_uploaded_and_mounted(self) -> None:
+        probe = Path(__file__).resolve().parents[1] / "layer_planner/profiler/chain_probe.py"
+        calls: list[tuple[str, str | None]] = []
+
+        class FakeExecutor:
+            def run(self, target, command, *, timeout=120.0, input_text=None):
+                calls.append((command, input_text))
+                return CommandResult(0, "", "")
+
+        options = CalibrationOptions(
+            image="img", worker_model="model", source_dir=None,
+            model_cache_mount="/hf", model_cache_target="/opt/hf",
+            chain_port=32911, dht_port=31361,
+        )
+        calibrator = LayerCalibrator(
+            executor=FakeExecutor(),
+            probe_client_path=probe,
+            target=NodeTarget(id="10.0.0.1", host="10.0.0.1"),
+            model={},
+            context_length=8,
+            options=options,
+        )
+        calibrator._start_worker(1, 5, "lpcal-10.0.0.1-1-5-1")
+        self.assertEqual(len(calls), 2)
+        upload, content = calls[0]
+        self.assertIn("cat > ", upload)
+        self.assertEqual(content, probe.read_text(encoding="utf-8"))
+        self.assertTrue(upload.endswith(".py"))
+        docker, _ = calls[1]
+        self.assertIn("/tmp/layer_planner_chain_probe_22.py:/probe_client.py:ro", docker)
+        self.assertIn("--dht_prefix lpcal10_0_0_1151", docker)
+        self.assertNotIn("--dht_prefix lpcal10.0.0.1151", docker)
+
+    def test_local_probe_uses_repo_path(self) -> None:
+        probe = Path(__file__).resolve().parents[1] / "layer_planner/profiler/chain_probe.py"
+
+        class FakeExecutor:
+            def run(self, *args, **kwargs):
+                raise AssertionError("local target must not upload the probe")
+
+        options = CalibrationOptions(
+            image="img", worker_model="model", source_dir=None,
+            model_cache_mount="/hf", model_cache_target="/opt/hf",
+            chain_port=32911, dht_port=31361,
+        )
+        calibrator = LayerCalibrator(
+            executor=FakeExecutor(), probe_client_path=probe,
+            target=NodeTarget(id="local", host="127.0.0.1", local=True),
+            model={}, context_length=8, options=options,
+        )
+        self.assertEqual(calibrator._probe_client_for_target(), str(probe))
 
 
 class SpeedProfileTests(unittest.TestCase):

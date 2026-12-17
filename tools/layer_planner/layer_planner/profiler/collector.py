@@ -583,6 +583,7 @@ class Collector:
                     model=model,
                     context_length=self.context_length,
                     options=options,
+                    vram_mb=representative.vram_mb,
                 )
                 measured = calibrator.measure()
             except Exception as exc:
