@@ -11,12 +11,12 @@ With Docker and Docker Compose running, run from the repository root:
 ./deploy/docker/run.sh --cpu up
 ```
 
-This builds the CPU image if it is missing, prepares `Qwen/Qwen3-0.6B` in a
-Docker volume, and starts a bootstrap and a worker serving all 28 layers. The
-script waits for the layers to become available and prints a test response.
-Allow time and network access for the first image build and the roughly 1.5 GB
-model download. Later starts reuse the image and cached weights. The bootstrap,
-worker, and client communicate on an internal Docker network.
+This pulls the CPU release image from GHCR if it is missing, prepares
+`Qwen/Qwen3-0.6B` in a Docker volume, and starts a bootstrap and a worker
+serving all 28 layers. Docker selects the image for `linux/amd64` or
+`linux/arm64`. The script waits for the layers and prints a test response.
+The first start needs network access for the image and the roughly 1.5 GB
+model download. Later starts reuse the image and cached weights.
 
 ```bash
 ./deploy/docker/run.sh --cpu ask "Say hello in one sentence."
@@ -39,7 +39,7 @@ Docker, run from the repository root:
 ./deploy/docker/run.sh --gpu up
 ```
 
-The command builds the `cu128` image if needed, runs a CUDA check, and starts
+The command pulls the `cu128` image from GHCR if needed, runs a CUDA check, and starts
 the same single-host deployment. The worker serves all 28 layers on one GPU
 in BF16 while the bootstrap and test client run on the CPU. On success the
 command prints `CUDA ready on ...` and a test response. This deployment has its
@@ -52,7 +52,25 @@ own Compose project and model cache, which it reuses between GPU runs.
 ./deploy/docker/run.sh --gpu down
 ```
 
+## Image versions
+
+Both quick starts use the published Git tag `v0.1.0-rc.1` by default. Set
+`BLOOMBEE_RELEASE_TAG` for `up` and `ask` to select another published version.
+For example, after publishing `v0.1.0`:
+
+```bash
+BLOOMBEE_RELEASE_TAG=v0.1.0 ./deploy/docker/run.sh --cpu up
+```
+
 ## Build
+
+For development, `--local` uses an image built from the current checkout
+and builds it if it is missing. Pass `--local` when you start the deployment
+and when you send a prompt to it.
+
+```bash
+./deploy/docker/run.sh --cpu --local up
+```
 
 ```bash
 ./build.sh cpu

@@ -4,8 +4,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 usage() {
-  printf 'Usage: %s {--cpu|--gpu} [up | ask "prompt" | status | logs [service] | down]\n' "$0"
+  printf 'Usage: %s {--cpu|--gpu} [--local] [up | ask "prompt" | status | logs [service] | down]\n' "$0"
   printf 'Start CPU: %s --cpu up\nStart NVIDIA GPU: %s --gpu up\n' "$0" "$0"
+  printf 'Use --local to build or reuse an image from this checkout.\n'
 }
 
 compose() {
@@ -67,6 +68,12 @@ esac
 shift
 export BLOOMBEE_WORKER_DEVICE BLOOMBEE_WORKER_DTYPE
 
+LOCAL_IMAGE=0
+if [[ "${1:-}" == --local ]]; then
+  LOCAL_IMAGE=1
+  shift
+fi
+
 COMMAND="${1:-up}"
 if [[ $# -gt 0 ]]; then shift; fi
 case "$COMMAND" in
@@ -81,8 +88,13 @@ command -v docker >/dev/null || fail 'Install Docker with Docker Compose to cont
 docker compose version >/dev/null 2>&1 || fail 'Docker Compose is required.'
 docker info >/dev/null 2>&1 || fail 'Start Docker, then run this command again.'
 
-build_info=$(DRY_RUN=1 TAG_SHA=0 IMAGE= "$SCRIPT_DIR/build.sh" "$IMAGE_FLAVOR")
-BLOOMBEE_DEPLOY_IMAGE=$(awk '$1 == "image:" { print $2 }' <<< "$build_info")
+if [[ "$LOCAL_IMAGE" == 1 ]]; then
+  build_info=$(DRY_RUN=1 TAG_SHA=0 IMAGE= "$SCRIPT_DIR/build.sh" "$IMAGE_FLAVOR")
+  BLOOMBEE_DEPLOY_IMAGE=$(awk '$1 == "image:" { print $2 }' <<< "$build_info")
+else
+  release_tag="${BLOOMBEE_RELEASE_TAG:-v0.1.0-rc.1}"
+  BLOOMBEE_DEPLOY_IMAGE="ghcr.io/pahansan/bloombee-enterprise:$release_tag-$IMAGE_FLAVOR"
+fi
 BLOOMBEE_MODEL=Qwen/Qwen3-0.6B
 BLOOMBEE_DHT_PREFIX=Qwen/Qwen3-0-6B
 BLOOMBEE_CACHE_TOKENS=256
@@ -91,8 +103,13 @@ export BLOOMBEE_DEPLOY_IMAGE BLOOMBEE_MODEL BLOOMBEE_DHT_PREFIX BLOOMBEE_CACHE_T
 case "$COMMAND" in
   up)
     if ! docker image inspect "$BLOOMBEE_DEPLOY_IMAGE" >/dev/null 2>&1; then
-      printf 'Building %s. The first build can take several minutes.\n' "$BLOOMBEE_DEPLOY_IMAGE"
-      DRY_RUN=0 TAG_SHA=0 IMAGE="$BLOOMBEE_DEPLOY_IMAGE" "$SCRIPT_DIR/build.sh" "$IMAGE_FLAVOR"
+      if [[ "$LOCAL_IMAGE" == 1 ]]; then
+        printf 'Building %s. The first build can take several minutes.\n' "$BLOOMBEE_DEPLOY_IMAGE"
+        DRY_RUN=0 TAG_SHA=0 PUSH_BY_DIGEST_TO= IMAGE="$BLOOMBEE_DEPLOY_IMAGE" "$SCRIPT_DIR/build.sh" "$IMAGE_FLAVOR"
+      else
+        printf 'Pulling %s from GHCR.\n' "$BLOOMBEE_DEPLOY_IMAGE"
+        docker pull "$BLOOMBEE_DEPLOY_IMAGE"
+      fi
     fi
 
     if [[ "$IMAGE_FLAVOR" == cu128 ]]; then

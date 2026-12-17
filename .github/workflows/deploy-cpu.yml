@@ -36,7 +36,7 @@ jobs:
         shell: bash
         run: |
           output="$RUNNER_TEMP/bloombee-cpu.log"
-          ./deploy/docker/run.sh --cpu up | tee "$output"
+          ./deploy/docker/run.sh --cpu --local up | tee "$output"
           if ! sed -n 's/^BloomBee is ready\. Test response: //p' "$output" | grep -iw Paris; then
             echo '::error::Expected the model to answer Paris in the startup probe.'
             exit 1
@@ -44,8 +44,8 @@ jobs:
 
       - name: Show Compose logs on failure
         if: failure() && steps.build.outcome == 'success'
-        run: ./deploy/docker/run.sh --cpu logs
+        run: ./deploy/docker/run.sh --cpu --local logs
 
       - name: Stop Compose
         if: always() && steps.build.outcome == 'success'
-        run: ./deploy/docker/run.sh --cpu down
+        run: ./deploy/docker/run.sh --cpu --local down
