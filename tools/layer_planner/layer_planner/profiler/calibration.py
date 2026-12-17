@@ -46,6 +46,11 @@ def _clean_name(value: str) -> str:
     return DOCKER_NAME_RE.sub("_", value)[:80]
 
 
+def _safe_dht_prefix(value: str) -> str:
+    """Container name -> DHT prefix; node ids are IPs, and dots are forbidden."""
+    return re.sub(r"[^A-Za-z0-9_]", "_", value.replace("-", ""))
+
+
 def _marked_json(text: str) -> dict[str, Any]:
     start = text.rfind(MARK_BEGIN)
     if start < 0:
@@ -69,13 +74,17 @@ def _internal_run(kinds: Sequence[str], kind: str, length: int) -> int | None:
     return None
 
 
-def _span_plan(layers: Sequence[Mapping[str, Any]]) -> tuple[str, int, list[tuple[int, int]], dict[str, Any]]:
+def _span_plan(
+    layers: Sequence[Mapping[str, Any]], *, max_span: int | None = None
+) -> tuple[str, int, list[tuple[int, int]], dict[str, Any]]:
     """Choose internal spans.
 
     Preferred: four/five-layer spans matching a real multi-layer stage.  This
     measures the marginal cost in a graph close to the production stage, not
     in a one-layer toy graph.  Small models without a five-layer run fall back
-    to the one/two-layer pair.
+    to the one/two-layer pair.  For a calibrated one-kind model with enough
+    free VRAM we widen the pair (4 and up to 12 layers): the 1-layer difference
+    of the default pair is smaller than the GPU clock noise on fast cards.
     """
 
     if len(layers) < 4:
@@ -89,6 +98,16 @@ def _span_plan(layers: Sequence[Mapping[str, Any]]) -> tuple[str, int, list[tupl
 
     if len(unique) == 1:
         kind = unique[0]
+        if max_span is not None and max_span >= 6:
+            n2 = min(int(max_span), 12)
+            run = _internal_run(kinds, kind, n2)
+            if run is not None:
+                n1 = max(2, min(4, n2 - 2))
+                return (
+                    "one_pair", run,
+                    [(run, run + n1), (run, run + n2)],
+                    {"kind_a": kind},
+                )
         run = _internal_run(kinds, kind, 5)
         if run is not None:
             return "one_long", run, [(run, run + 4), (run, run +5)], {"kind_a": kind}
@@ -137,6 +156,7 @@ class LayerCalibrator:
         model: Mapping[str, Any],
         context_length: int,
         options: CalibrationOptions,
+        vram_mb: int | None = None,
     ) -> None:
         self.executor = executor
         self.probe_client_path = probe_client_path
@@ -145,6 +165,56 @@ class LayerCalibrator:
         self.context_length = context_length
         self.options = options
         self.container_counter = 0
+        self._remote_probe_path: str | None = None
+        self.vram_mb = vram_mb
+
+    def _extended_span_limit(self) -> int:
+        """Largest calibration span that fits the target card, capped at 12.
+
+        Weights and two replica KV caches are included; keep 512 MiB fixed
+        headroom and never use more than half of VRAM by this estimate.
+        """
+        if not self.vram_mb or self.vram_mb <= 0:
+            return 0
+        kinds = {str(layer["kind"]) for layer in self.model["layers"]}
+        if len(kinds) != 1:
+            return 0
+        budget_mb = min(self.vram_mb - 2048, self.vram_mb * 0.5)
+        if budget_mb <= 0:
+            return 0
+        max_len = self.context_length + self.options.warmup + self.options.steps + 16
+        max_weight = max(int(layer["weight_bytes"]) for layer in self.model["layers"])
+        max_kv = max(int(layer["kv_bytes_per_token"]) for layer in self.model["layers"])
+        per_layer = max_weight + max_kv * max_len * 2  # two executor replicas
+        if per_layer <= 0:
+            return 0
+        usable = budget_mb * (1 << 20) - 512 * (1 << 20)
+        return max(0, min(12, int(usable // per_layer)))
+
+    def _probe_client_for_target(self) -> str:
+        """Path of chain_probe.py on the calibration target.
+
+        The controller's repo path does not exist on remote nodes, so upload
+        the probe there once and mount the uploaded copy.
+        """
+        if self.target.local:
+            return str(self.probe_client_path)
+        if self._remote_probe_path is None:
+            remote = f"/tmp/layer_planner_chain_probe_{self.target.port}.py"
+            content = self.probe_client_path.read_text(encoding="utf-8")
+            result = self.executor.run(
+                self.target,
+                f"cat > {_shell_quote(remote)}",
+                timeout=60.0,
+                input_text=content,
+            )
+            if result.returncode != 0:
+                raise CalibrationError(
+                    f"cannot upload chain probe to {self.target.host}: "
+                    f"{result.stderr.strip() or result.stdout.strip()}"
+                )
+            self._remote_probe_path = remote
+        return self._remote_probe_path
 
     def _start_worker(
         self,
@@ -168,7 +238,7 @@ class LayerCalibrator:
         for key, value in (extra_env or {}).items():
             env.extend(["-e", f"{key}={value}"])
         mounts = [
-            "-v", f"{self.probe_client_path}:/probe_client.py:ro",
+            "-v", f"{self._probe_client_for_target()}:/probe_client.py:ro",
         ]
         if opts.source_dir:
             mounts.extend(
@@ -182,7 +252,7 @@ class LayerCalibrator:
             *env, *mounts, opts.image,
             "python", "-m", "bloombee.cli.run_server", opts.worker_model,
             "--new_swarm",
-            "--dht_prefix", name.replace("-", ""),
+            "--dht_prefix", _safe_dht_prefix(name),
             "--block_indices", f"{start}:{end}",
             "--identity_path", f"{opts.model_cache_target}/{name}.id",
             "--host_maddrs", f"/ip4/0.0.0.0/tcp/{opts.dht_port}",
@@ -274,7 +344,9 @@ class LayerCalibrator:
 
     def measure(self) -> dict[str, Any]:
         layers = list(self.model["layers"])
-        method, index, spans, kinds = _span_plan(layers)
+        method, index, spans, kinds = _span_plan(
+            layers, max_span=self._extended_span_limit()
+        )
         values = {}
         for start, end in spans:
             values[(start, end)] = self._measure_span(start, end)
@@ -288,6 +360,14 @@ class LayerCalibrator:
             t2 = values[spans[1]]
             fixed = 2.0 * t1 - t2
             kind_ms = {kinds["kind_a"]: t2 - t1}
+        elif method == "one_pair":
+            a = values[spans[0]]
+            b = values[spans[1]]
+            n1 = spans[0][1] - spans[0][0]
+            n2 = spans[1][1] - spans[1][0]
+            slope = (b - a) / (n2 - n1)
+            fixed = a - n1 * slope
+            kind_ms = {kinds["kind_a"]: slope}
         elif method == "two_long":
             a4 = values[spans[0]]
             a5 = values[spans[1]]
