@@ -959,7 +959,7 @@ class ModuleContainer(threading.Thread):
                     # binding one executor per handler is not enough either, because
                     # a handler can serve several sessions at once.
                     _cap = int(os.environ.get("BLOOMBEE_MONO_SESSIONS", "0") or 0)
-                    _replicas = min(_cap if _cap > 0 else 2 * len(self.conn_handlers), 8)
+                    _replicas = _cap if _cap > 0 else 2 * len(self.conn_handlers)
                     _mono_pool = build_pool(self.module_backends, inference_max_length, replicas=max(2, _replicas))
                     for _h in self.conn_handlers:
                         # no CUDA in handlers => the CPU worker drives executors in-process
@@ -996,33 +996,43 @@ class ModuleContainer(threading.Thread):
                     # [CHAIN] optional self-driving decode chain (client stays out of the
                     # per-token loop). Off unless BLOOMBEE_CHAIN_LISTEN is set.
                     if os.environ.get("BLOOMBEE_CHAIN_LISTEN", "").strip():
-                        from bloombee.server.decode_chain import RowEngine, chain_from_env
+                        from bloombee.server.decode_chain import (
+                            RowEngine, chain_from_env, row_engine_modes,
+                        )
 
-                        # The chain draws replicas from the same pool as the RPC
-                        # handlers: each chain connection takes a replica for its
-                        # session and returns it on close, so a chain session never
-                        # shares a KV cache with another client.
+                        # Without a row engine the chain draws replicas from the
+                        # same pool as the RPC handlers: each connection takes a
+                        # replica for its session and returns it on close.
                         _chain_svc = _mono_pool.service(0)
                         _engine = None
                         _next = os.environ.get("BLOOMBEE_CHAIN_NEXT", "").strip()
-                        _rows = int(os.environ.get("BLOOMBEE_CHAIN_BATCH", "4"))
-                        # The row engine is driven by token ids, so the stage must both
-                        # embed and apply the head. A tail span of the linear layout
-                        # sees hidden states and owns only the head; giving it an engine
-                        # captured a token graph with no embedding table, and the
-                        # TypeError took the whole monolithic setup down (the chain
-                        # listener never started, so a 2-node chain could not run).
-                        if (_rows > 1 and not _next and not _mono_pool.in_process
-                                and _chain_svc.want_head and _chain_svc.want_embed):
-                            # A standalone head stage can put every session in one
-                            # replay: one KV row per connection, weights read once.
-                            # The chain lives in this (CUDA-capable) process, so the
-                            # engine drives the executor directly: no service queue
-                            # and no CUDA->CPU copy per step.
+                        _rows_env = os.environ.get("BLOOMBEE_CHAIN_BATCH")
+                        _rows = int(_rows_env or "4")
+                        # Standalone spans have always used the row engine. A
+                        # multi-node stage needs BLOOMBEE_CHAIN_BATCH set explicitly:
+                        # the distributed path is opt-in until its transport/batching
+                        # trade-off is measured on the target link.
+                        _standalone = (not _next and _chain_svc.want_head
+                                       and _chain_svc.want_embed)
+                        if (_rows > 1 and not _mono_pool.in_process
+                                and (_standalone or _rows_env is not None)):
+                            _token_in, _token_out, _head_only = row_engine_modes(
+                                _chain_svc.want_embed, _chain_svc.want_head, bool(_next),
+                            )
                             _chain_exec = _mono_pool.services[0].executor.clone()
-                            _chain_exec.enable_rows(_rows)
-                            _engine = RowEngine(_chain_exec, _rows)
-                            logger.info("[CHAIN] batched row engine: %d rows", _rows)
+                            _chain_exec.enable_rows(
+                                _rows, token_in=_token_in, token_out=_token_out,
+                                head_only=_head_only,
+                            )
+                            _engine = RowEngine(
+                                _chain_exec, _rows, token_in=_token_in,
+                                token_out=_token_out, head_only=_head_only,
+                            )
+                            logger.info(
+                                "[CHAIN] batched row engine: %d rows "
+                                "(token_in=%s token_out=%s head_only=%s)",
+                                _rows, _token_in, _token_out, _head_only,
+                            )
                         chain_from_env(
                             _mono_pool, _chain_svc.want_embed, _chain_svc.want_head, _engine,
                         )

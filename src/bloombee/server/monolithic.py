@@ -380,14 +380,26 @@ class MonolithicSpanExecutor:
         return h
 
     # ------------------------------------------------------------- row batching
-    def enable_rows(self, rows: int) -> None:
+    def enable_rows(self, rows: int, *, token_in: bool = True, token_out: bool = True,
+                    head_only: bool = False) -> None:
         """Serve `rows` sessions concurrently in one replay (one KV row per session).
 
         Each session keeps its own slot in a [rows, heads, max_len, dim] cache and
         its own position; one replay processes one token per session, so the weights
-        are read once for all of them. Only the paths a chain stage needs are
-        captured: hidden states in/out and tokens in/tokens out.
+        are read once for all of them.  `token_in` selects whether the span takes
+        token ids or hidden states, `token_out` whether the local span ends in the
+        lm_head, and `head_only` captures an additional hidden->token graph for an
+        edge stage that applies the head after a downstream stage answered.
         """
+        self.row_token_in = bool(token_in)
+        self.row_token_out = bool(token_out)
+        self.row_head_only = bool(head_only)
+        if self.row_token_in and self.embed_w is None:
+            raise RuntimeError("row engine: token input needs an embedding table")
+        if self.row_token_out and self.lm_w is None:
+            raise RuntimeError("row engine: token output needs the lm_head")
+        if self.row_head_only and self.lm_w is None:
+            raise RuntimeError("row engine: head-only mode needs the lm_head")
         self.rows = int(rows)
         dev, dt, hd = self.device, self.dtype, self.head_dim
         self.kv_rows = [
@@ -475,17 +487,17 @@ class MonolithicSpanExecutor:
     def _capture_rows(self) -> None:
         pos, tok = self.pos_rows, self.tok_rows
 
-        def fwd_hidden():
-            return self._stack_rows(self.x_rows, pos)
+        def fwd_local():
+            h = F.embedding(tok, self.embed_w) if self.row_token_in else self.x_rows
+            out = self._stack_rows(h, pos)
+            return self._head_rows(out) if self.row_token_out else out
 
-        def fwd_tokens():
-            h = F.embedding(tok, self.embed_w)
-            return self._head_rows(self._stack_rows(h, pos))
+        def fwd_head():
+            # An edge stage owns lm_head but not the local layers that produced the
+            # hidden it must score: the downstream stage's hidden is scored directly.
+            return self._head_rows(self.x_rows)
 
-        for out_tok, fn in ((False, fwd_hidden), (True, fwd_tokens)):
-            if out_tok and self.lm_w is None:
-                continue
-            dst = self.out_tok_rows if out_tok else self.out_hid_rows
+        def capture(key, fn, dst):
             with torch.no_grad():
                 for _ in range(3):
                     dst.copy_(fn())
@@ -493,11 +505,22 @@ class MonolithicSpanExecutor:
                 g = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(g, pool=torch.cuda.graph_pool_handle()):
                     dst.copy_(fn())
-            self._row_graphs[out_tok] = (g, dst)
-        logger.info("[MONOLITHIC] captured row graphs for %d rows", self.rows)
+            self._row_graphs[key] = (g, dst)
 
-    def prefill_row(self, row: int, ids: torch.Tensor) -> torch.Tensor:
+        local_dst = self.out_tok_rows if self.row_token_out else self.out_hid_rows
+        capture((self.row_token_in, self.row_token_out, False), fwd_local, local_dst)
+        if self.row_head_only:
+            capture((False, True, True), fwd_head, self.out_tok_rows)
+        logger.info(
+            "[MONOLITHIC] captured row graphs (token_in=%s token_out=%s head_only=%s) for %d rows",
+            self.row_token_in, self.row_token_out, self.row_head_only, self.rows,
+        )
+
+    def prefill_row(self, row: int, ids: torch.Tensor, *,
+                    out_tokens: Optional[bool] = None) -> torch.Tensor:
         """Prompt of one session into its own KV row; returns the first token."""
+        if out_tokens is None:
+            out_tokens = self.lm_w is not None
         ids = ids.to(device=self.device, dtype=torch.long)
         t = ids.shape[1]
         if t > 1:
@@ -510,16 +533,51 @@ class MonolithicSpanExecutor:
                 out = self._stack_rows(h, pos, mask, kv=kv)
                 # prefill runs eagerly (outside the graph), so it argmaxes: drawing
                 # from a generator registered with a captured graph is illegal there
-                tok = self._head_argmax(out) if self.lm_w is not None else out[:, -1:]
+                if out_tokens:
+                    if self.lm_w is None:
+                        raise RuntimeError("cannot apply the lm_head: this span does not own one")
+                    tok = self._head_argmax(out)
+                else:
+                    tok = out
             self.pos_now[row] = t  # a prompt starts the session on this row
             return tok
         # a single-token prompt continues that row
-        return self.step_rows(ids, only_row=row)
+        return self.step_rows(ids, only_row=row, out_tokens=out_tokens)[row:row + 1]
+
+    def prefill_hidden_row(self, row: int, hidden: torch.Tensor, *,
+                           out_tokens: Optional[bool] = None) -> torch.Tensor:
+        """Prompt hidden states into one KV row; returns hidden states or first token."""
+        if out_tokens is None:
+            out_tokens = self.lm_w is not None
+        hidden = hidden.to(device=self.device, dtype=self.dtype)
+        if hidden.dim() == 2:
+            hidden = hidden.unsqueeze(0)
+        t = hidden.shape[1]
+        if t > 1:
+            pos = torch.arange(t, device=self.device).unsqueeze(0)
+            causal = torch.triu(torch.ones(t, t, device=self.device, dtype=torch.bool), diagonal=1)
+            mask = torch.zeros(1, 1, t, t, dtype=self.dtype, device=self.device).masked_fill(causal, float("-inf"))
+            kv = [(kc[row:row + 1], vc[row:row + 1]) for kc, vc in self.kv_rows]
+            with torch.no_grad():
+                out = self._stack_rows(hidden, pos, mask, kv=kv)
+                if out_tokens:
+                    if self.lm_w is None:
+                        raise RuntimeError("cannot apply the lm_head: this span does not own one")
+                    out = self._head_argmax(out)
+            self.pos_now[row] = t
+            return out
+        return self.step_hidden_rows(hidden, only_row=row, out_tokens=out_tokens)[row:row + 1]
 
     def step_rows(self, tokens: torch.Tensor, active: Optional[torch.Tensor] = None,
                   only_row: Optional[int] = None, out_tokens: bool = True) -> torch.Tensor:
         """One token per active row in a single replay (or just `only_row`)."""
-        tokens = tokens.to(device=self.device, dtype=torch.long).reshape(self.rows, 1)
+        if self.row_token_in is False:
+            raise RuntimeError("row engine: this span takes hidden states, not token ids")
+        tokens = tokens.to(device=self.device, dtype=torch.long).reshape(-1)
+        if tokens.numel() == 1:
+            tokens = tokens.expand(self.rows).view(self.rows, 1)
+        else:
+            tokens = tokens.reshape(self.rows, 1)
         if active is None:
             active = torch.ones(self.rows, dtype=torch.bool, device=self.device)
         else:
@@ -529,17 +587,72 @@ class MonolithicSpanExecutor:
             active[only_row] = True
         # always the configured width: identical math for one client and for many
         out_tok = bool(out_tokens and self.lm_w is not None)
-        g, dst = self._row_graphs[out_tok]
-        if out_tok:
-            self.tok_rows.copy_(tokens)
+        g, dst = self._row_graphs[(True, out_tok, False)]
+        self.tok_rows.copy_(tokens)
         self.pos_rows.copy_(self.pos_now)
         g.replay()
         step = active.to(torch.long)
         self.pos_now += step
-        if self._samp_rows is not None:
+        if self._samp_rows is not None and out_tok:
             # a row's random stream advances only when that row decodes, which is what
             # makes a seeded run reproduce itself regardless of the other sessions
             self._samp_rows.counter += step
+        return dst.clone()
+
+    def step_hidden_rows(self, hidden: torch.Tensor, active: Optional[torch.Tensor] = None,
+                         only_row: Optional[int] = None,
+                         out_tokens: bool = True) -> torch.Tensor:
+        """One hidden token per active row in a single replay (hidden input span)."""
+        if self.row_token_in:
+            raise RuntimeError("row engine: this span takes token ids, not hidden states")
+        hidden = hidden.to(device=self.device, dtype=self.dtype)
+        if hidden.dim() == 2:
+            hidden = hidden.unsqueeze(0)
+        if active is None:
+            active = torch.ones(self.rows, dtype=torch.bool, device=self.device)
+        else:
+            active = active.to(device=self.device, dtype=torch.bool)
+        if only_row is not None:
+            active = torch.zeros(self.rows, dtype=torch.bool, device=self.device)
+            active[only_row] = True
+        if hidden.shape[0] == 1 and self.rows > 1:
+            self.x_rows.zero_()
+            self.x_rows[only_row if only_row is not None else 0] = hidden[0]
+        else:
+            self.x_rows.copy_(hidden.reshape(self.rows, 1, self.hidden))
+        out_tok = bool(out_tokens and self.lm_w is not None)
+        g, dst = self._row_graphs[(False, out_tok, False)]
+        self.pos_rows.copy_(self.pos_now)
+        g.replay()
+        step = active.to(torch.long)
+        self.pos_now += step
+        if self._samp_rows is not None and out_tok:
+            self._samp_rows.counter += step
+        return dst.clone()
+
+    def apply_head_rows(self, hidden: torch.Tensor, active: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """Apply only norm+lm_head to one hidden per active row (edge-node head)."""
+        if not self.row_head_only:
+            raise RuntimeError("row engine: head-only graph was not captured")
+        hidden = hidden.to(device=self.device, dtype=self.dtype)
+        if hidden.dim() == 3:
+            hidden = hidden[:, -1:]
+        if hidden.dim() == 2:
+            hidden = hidden.unsqueeze(0)
+        if active is None:
+            active = torch.ones(self.rows, dtype=torch.bool, device=self.device)
+        else:
+            active = active.to(device=self.device, dtype=torch.bool)
+        if hidden.shape[0] == 1 and self.rows > 1:
+            self.x_rows.zero_()
+            self.x_rows[0] = hidden[0]
+        else:
+            self.x_rows.copy_(hidden.reshape(self.rows, 1, self.hidden))
+        g, dst = self._row_graphs[(False, True, True)]
+        with torch.no_grad():
+            g.replay()
+        if self._samp_rows is not None:
+            self._samp_rows.counter += active.to(torch.long)
         return dst.clone()
 
     # -------------------------------------------------------------------- api
