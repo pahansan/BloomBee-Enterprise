@@ -155,6 +155,23 @@ class RowEngineSchedulingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(decoded.dtype, dtype)
                 self.assertTrue(torch.equal(decoded, hidden))
 
+    async def test_batch_frame_timing_metadata(self):
+        hidden = torch.randn(4, 1, 1024, dtype=torch.float16)
+        ready = {}
+        frame = _encode_batch_request(0, list(range(4)), hidden, timing=ready)
+        self.assertEqual(ready["raw_bytes"], 4 * 1024 * 2)
+        self.assertEqual(ready["wire_bytes"], len(frame))
+        reader = asyncio.StreamReader()
+        reader.feed_data(frame)
+        reader.feed_eof()
+        received = {}
+        kind, (flags, row_ids, decoded) = await _read_frame(reader, timing=received)
+        self.assertEqual(kind, "B")
+        self.assertEqual(row_ids, [0, 1, 2, 3])
+        self.assertGreater(received["raw_recv_us"], 0)
+        self.assertGreaterEqual(received["parse_ms"], 0.0)
+        self.assertTrue(torch.equal(decoded, hidden))
+
     async def test_batch_hello(self):
         reader = asyncio.StreamReader()
         reader.feed_data(_encode_batch_hello(32))

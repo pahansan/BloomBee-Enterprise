@@ -112,6 +112,7 @@ Environment:
 | `BLOOMBEE_CHAIN_COMPRESS_MIN_BYTES` | `32768` (default) | smaller frames are sent uncompressed |
 | `BLOOMBEE_CHAIN_ADMISSION_TIMEOUT` | `5` (default) | seconds a connection waits for a free replica when the row engine is off |
 | `BLOOMBEE_CHAIN_TRACE` | `0` | `1` logs one line per replay: which rows were batched, and how long the pump spent in the call |
+| `BLOOMBEE_CHAIN_TIMING` | `0` | `1` enables per-batch stage timings (`[CHAIN_TIMING]`): GPU compute, GPU→CPU, CPU→NIC, NIC→NIC, NIC→CPU, CPU→GPU. Measurement only; it adds synchronization and should be off for throughput runs |
 
 Flags that matter:
 
@@ -472,11 +473,19 @@ accordingly.
 
 The 2026-12-17 experiment data, including the base microbatch sweep and the failed
 larger-width runs, is in `experiments/2026-12-17-fastpath/FAST_PATH_2PC_WIN.md`.
+Equivalent full-batch stage timings (N=64, prompt 32 + 64 generated, `max_len=96`,
+base without micro-batching, fast one lane) are in
+`experiments/2026-12-17-fastpath/STAGE_TIMING_EQUIV.md` and the two
+`stage_timing_equiv*.csv` files; they use `BLOOMBEE_CHAIN_TIMING=1` on the fast
+side. The fast timing client holds all prefills before decode and uses a 50 ms batch
+window so every decode batch is the full 64 rows. Cross-host `T_NIC→NIC` needs a
+continuous clock offset monitor (`experiments/2026-12-17-fastpath/scripts/clock_monitor.py`):
+on WSL the offset drifted from about -81 ms to -472 ms during one timing run.
 Correctness was re-checked on the final commit `87ee4a7` on 2 PCs at N=16 with the
 compressed batched link: `match_solo` was true for all 16 sessions
 (`experiments/2026-12-17-fastpath/verify_final_n16/`), and the worker logs show
 `batched_link=True` and 16-row row mode. An earlier check run is
-`row2_batchlink_check_n16_ml96_comp`. The nine tests in
+`row2_batchlink_check_n16_ml96_comp`. The ten tests in
 `tests/test_distributed_row_engine.py` include a bit-exact fp16/fp32 round-trip of
-compressed batch frames. The VPN is shared and noisy; run your own repeat before
+compressed batch frames and the new timing metadata checks. The VPN is shared and noisy; run your own repeat before
 presenting absolute numbers.

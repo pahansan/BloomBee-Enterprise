@@ -64,9 +64,30 @@ except Exception:  # optional: the batched link simply stays uncompressed
 logger = logging.getLogger(__name__)
 
 TRACE = os.environ.get("BLOOMBEE_CHAIN_TRACE", "0") == "1"
+CHAIN_TIMING = os.environ.get("BLOOMBEE_CHAIN_TIMING", "0") == "1"
 
 _U32 = struct.Struct("!I")
 MAX_HIDDEN_ROWS = 8192
+
+
+def _wall_us() -> int:
+    """Wall-clock microseconds.  Stage timing needs comparable clocks across hosts."""
+    return time.time_ns() // 1000
+
+
+def _call_timed(fn):
+    """Run one graph call on a worker thread and return (output, GPU ms)."""
+    if torch.cuda.is_available():
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record()
+        out = fn()
+        end.record()
+        end.synchronize()
+        return out, float(start.elapsed_time(end))
+    start = time.perf_counter()
+    out = fn()
+    return out, (time.perf_counter() - start) * 1000.0
 
 # On the GPU fast path the executor already computes in fp16. Widening the same
 # values to fp32 for transport doubled every hidden-state frame for no gain;
@@ -155,7 +176,8 @@ def _encode_frame(kind: str, value: torch.Tensor) -> bytes:
     return _encode_tokens(value) if kind == "T" else _encode_hidden(value)
 
 
-def _encode_batch_request(flags: int, row_ids: list[int], hidden: torch.Tensor) -> bytes:
+def _encode_batch_request(flags: int, row_ids: list[int], hidden: torch.Tensor,
+                          *, timing: Optional[dict] = None) -> bytes:
     """One B frame: batch header, row ids, then the hidden rows.
 
     `hidden` is [count, t, dim]. Decode uses t=1 for a batch of rows, prefill
@@ -171,7 +193,9 @@ def _encode_batch_request(flags: int, row_ids: list[int], hidden: torch.Tensor) 
     dtype = hidden.dtype if hidden.dtype in (torch.float16, torch.float32) else _HIDDEN_DTYPE
     if dtype == torch.float16:
         flags |= _BATCH_FP16
+    send_start = time.perf_counter() if timing is not None else 0.0
     payload = hidden.detach().to(dtype).cpu().contiguous()
+    gpu2cpu_end = time.perf_counter() if timing is not None else 0.0
     ids = struct.pack(f"!{count}I", *[int(r) for r in row_ids])
     raw = payload.numpy().tobytes()
     body = raw
@@ -198,7 +222,13 @@ def _encode_batch_request(flags: int, row_ids: list[int], hidden: torch.Tensor) 
         else:
             body = raw
     header = struct.pack("!IIII", int(flags), count, t, dim)
-    return b"B" + header + ids + body
+    frame = b"B" + header + ids + body
+    if timing is not None:
+        timing["gpu2cpu_ms"] = (gpu2cpu_end - send_start) * 1000.0
+        timing["encode_ms"] = (time.perf_counter() - gpu2cpu_end) * 1000.0
+        timing["raw_bytes"] = len(raw)
+        timing["wire_bytes"] = len(frame)
+    return frame
 
 
 def _encode_batch_hello(rows: int) -> bytes:
@@ -212,7 +242,8 @@ def _encode_batch_sampling(row: int, temperature: float, top_p: float, seed: int
             + _U32.pack(int(seed) & 0xFFFFFFFF))
 
 
-async def _read_frame(reader: asyncio.StreamReader) -> Tuple[str, Any]:
+async def _read_frame(reader: asyncio.StreamReader,
+                      *, timing: Optional[dict] = None) -> Tuple[str, Any]:
     kind = await reader.readexactly(1)
     if kind == b"T":
         (n,) = _U32.unpack(await reader.readexactly(4))
@@ -255,6 +286,9 @@ async def _read_frame(reader: asyncio.StreamReader) -> Tuple[str, Any]:
             comp_high = await reader.readexactly(comp_len)
             numel = count * t * dim
             low = await reader.readexactly(raw_size - numel)
+            if timing is not None:
+                timing["raw_recv_us"] = _wall_us()
+                parse_start = time.perf_counter()
             high = _zstd_decompressor().decompress(
                 comp_high, max_output_size=numel
             )
@@ -272,7 +306,13 @@ async def _read_frame(reader: asyncio.StreamReader) -> Tuple[str, Any]:
             raw = bytes(raw)
         else:
             raw = await reader.readexactly(raw_size)
+            if timing is not None:
+                timing["raw_recv_us"] = _wall_us()
+                parse_start = time.perf_counter()
         hidden = torch.frombuffer(bytearray(raw), dtype=dtype).view(count, t, dim)
+        if timing is not None:
+            timing["parse_ms"] = (time.perf_counter() - parse_start) * 1000.0
+            timing["payload_bytes"] = raw_size
         return "B", (flags, row_ids, hidden)
     if kind == b"C":
         row, t_ms, p_ms, seed = struct.unpack("!IIII", await reader.readexactly(16))
@@ -358,6 +398,7 @@ class ChainBatchLink:
         self._lock = asyncio.Lock()
         self._pending: dict[int, tuple[torch.Tensor, asyncio.Future]] = {}
         self._task: Optional[asyncio.Task] = None
+        self._decode_seq = 0
         self._window = float(
             os.environ.get("BLOOMBEE_CHAIN_BATCH_LINK_WINDOW_MS", "5.0")
         ) / 1000.0
@@ -382,15 +423,27 @@ class ChainBatchLink:
                 f"batched link width mismatch: upstream {self.rows}, downstream {info[1]}"
             )
         self._reader, self._writer = reader, writer
+        if CHAIN_TIMING:
+            self._decode_seq = 0
         self._writer.write(_encode_batch_hello(self.rows))
         await self._writer.drain()
 
-    async def _exchange(self, frame: bytes) -> Tuple[str, torch.Tensor]:
+    async def _exchange(self, frame: bytes,
+                        *, timing: Optional[dict] = None) -> Tuple[str, torch.Tensor]:
         async with self._lock:
             await self._ensure()
+            write_start = time.perf_counter() if timing is not None else 0.0
+            if timing is not None:
+                timing["send_start_us"] = _wall_us()
             self._writer.write(frame)
             await self._writer.drain()
-            return await _read_frame(self._reader)
+            if timing is not None:
+                timing["cpu2nic_ms"] = (time.perf_counter() - write_start) * 1000.0
+                timing["send_end_us"] = _wall_us()
+            response = await _read_frame(self._reader)
+            if timing is not None:
+                timing["reply_done_us"] = _wall_us()
+            return response
 
     async def _control(self, frame: bytes) -> None:
         async with self._lock:
@@ -441,8 +494,19 @@ class ChainBatchLink:
                     [batch[r][0].reshape(1, 1, -1).to(self.hidden_dtype) for r in rows],
                     dim=0,
                 )
-                frame = _encode_batch_request(0, rows, hidden)
-                kind, out = await self._exchange(frame)
+                timing = {} if CHAIN_TIMING else None
+                frame = _encode_batch_request(0, rows, hidden, timing=timing)
+                kind, out = await self._exchange(frame, timing=timing)
+                if timing is not None:
+                    self._decode_seq += 1
+                    logger.info(
+                        "[CHAIN_TIMING] event=tx seq=%d rows=%d bytes=%d raw_bytes=%d "
+                        "gpu2cpu_ms=%.3f encode_ms=%.3f cpu2nic_ms=%.3f send_end_us=%d",
+                        self._decode_seq, len(rows),
+                        timing.get("wire_bytes", 0), timing.get("raw_bytes", 0),
+                        timing.get("gpu2cpu_ms", 0.0), timing.get("encode_ms", 0.0),
+                        timing.get("cpu2nic_ms", 0.0), timing.get("send_end_us", 0),
+                    )
                 if kind == "T":
                     out = out.reshape(-1)
                     if out.numel() != len(rows):
@@ -557,6 +621,7 @@ class RowEngine:
             raise RuntimeError("row engine: batch row id out of range")
         if len(set(row_ids)) != len(row_ids):
             raise RuntimeError("row engine: duplicate row id in batch")
+        copy_start = time.perf_counter() if CHAIN_TIMING else 0.0
         full = torch.zeros(
             self.rows, 1, self.executor.hidden, dtype=self.hidden_dtype
         )
@@ -564,13 +629,26 @@ class RowEngine:
         for i, row in enumerate(row_ids):
             full[row] = hidden[i, 0].to(self.hidden_dtype)
             active[row] = True
+        h2d_ms = 0.0
+        if CHAIN_TIMING:
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            h2d_ms = (time.perf_counter() - copy_start) * 1000.0
         loop = asyncio.get_running_loop()
         async with self._lock:
-            out = await loop.run_in_executor(
-                None,
-                lambda: self.executor.step_hidden_rows(
-                    full, active, out_tokens=self.token_out
-                ),
+            fn = lambda: self.executor.step_hidden_rows(
+                full, active, out_tokens=self.token_out
+            )
+            if CHAIN_TIMING:
+                out, compute_ms = await loop.run_in_executor(
+                    None, _call_timed, fn
+                )
+            else:
+                out = await loop.run_in_executor(None, fn)
+        if CHAIN_TIMING:
+            logger.info(
+                "[CHAIN_TIMING] event=tail_compute rows=%d h2d_ms=%.3f compute_ms=%.3f",
+                len(row_ids), h2d_ms, compute_ms,
             )
         return out[row_ids]
 
@@ -628,13 +706,24 @@ class RowEngine:
             _t0 = time.perf_counter()
             try:
                 async with self._lock:
-                    out = await loop.run_in_executor(None, fn)
+                    if CHAIN_TIMING:
+                        out, compute_ms = await loop.run_in_executor(
+                            None, _call_timed, fn
+                        )
+                    else:
+                        out = await loop.run_in_executor(None, fn)
             except Exception as exc:  # fail the waiters instead of leaving them hanging
                 for row, (_, fut) in batch.items():
                     if not fut.done():
                         fut.set_exception(exc)
                 self._pending.clear()
                 return
+            if CHAIN_TIMING:
+                logger.info(
+                    "[CHAIN_TIMING] event=compute role=%s rows=%d compute_ms=%.3f",
+                    "first" if self.token_in else "middle",
+                    int(active.sum()), compute_ms,
+                )
             if TRACE:
                 logger.info("[CHAIN_BATCH] rows=%s active=%d took=%.2f ms",
                             sorted(batch), int(active.sum()), (time.perf_counter() - _t0) * 1000)
@@ -939,8 +1028,10 @@ async def _serve_batch_link(reader: asyncio.StreamReader,
     engine = stage.engine
     if engine is None or engine.token_in or stage.next_addr is not None:
         raise RuntimeError("this stage cannot serve a batched inter-stage link")
+    decode_seq = 0
     while True:
-        kind, payload = await _read_frame(reader)
+        timing = {} if CHAIN_TIMING else None
+        kind, payload = await _read_frame(reader, timing=timing)
         if kind == "C":
             row, temperature, top_p, seed = payload
             engine.set_sampling(row, temperature, top_p, seed)
@@ -956,6 +1047,13 @@ async def _serve_batch_link(reader: asyncio.StreamReader,
         else:
             if hidden.shape[1] != 1:
                 raise RuntimeError("a decode batch must carry one token per row")
+            if timing is not None:
+                decode_seq += 1
+                logger.info(
+                    "[CHAIN_TIMING] event=rx seq=%d rows=%d raw_recv_us=%d parse_ms=%.3f",
+                    decode_seq, len(row_ids), timing.get("raw_recv_us", 0),
+                    timing.get("parse_ms", 0.0),
+                )
             out = await engine.step_hidden_batch(row_ids, hidden)
         _t1 = time.perf_counter() if TRACE else 0.0
         if out.dtype == torch.long:
