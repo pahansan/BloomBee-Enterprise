@@ -1,0 +1,51 @@
+name: CPU Docker deployment
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  cpu-compose:
+    name: CPU Compose (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Build CPU image
+        id: build
+        run: ./deploy/docker/build.sh cpu --platform "${{ matrix.platform }}"
+
+      - name: Start Compose and verify model response
+        shell: bash
+        run: |
+          output="$RUNNER_TEMP/bloombee-cpu.log"
+          ./deploy/docker/run.sh --cpu --local up | tee "$output"
+          if ! sed -n 's/^BloomBee is ready\. Test response: //p' "$output" | grep -iw Paris; then
+            echo '::error::Expected the model to answer Paris in the startup probe.'
+            exit 1
+          fi
+
+      - name: Show Compose logs on failure
+        if: failure() && steps.build.outcome == 'success'
+        run: ./deploy/docker/run.sh --cpu --local logs
+
+      - name: Stop Compose
+        if: always() && steps.build.outcome == 'success'
+        run: ./deploy/docker/run.sh --cpu --local down

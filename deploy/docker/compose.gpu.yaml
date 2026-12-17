@@ -1,0 +1,11 @@
+name: bloombee-deploy-gpu
+
+services:
+  worker:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
