@@ -166,8 +166,9 @@ the branches too, not on `main`. Once the stack is merged, drop both mounts.
 requires `BLOOMBEE_SAMPLING=1` on the worker, on a greedy worker the client says so and
 keeps decoding greedily. `/reset` forgets the conversation, `/exit` quits, `--thinking`
 lets a reasoning model emit its ` thinking` block (slower, more tokens). Keep `--max-context`
-at or below the worker's `--inference_max_length` (512), or the older turns will be
-trimmed by the client before they reach the worker.
+at or below the worker's `--inference_max_length` (the single-node example uses 512;
+a tight two-node deployment uses 96), or the older turns will be trimmed by the client
+before they reach the worker.
 
 ### 4.2 N concurrent sessions - the throughput measurement
 
