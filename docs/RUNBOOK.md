@@ -129,11 +129,14 @@ A healthy start looks like this (all four lines are what you grep for):
 [CHAIN] listening on 0.0.0.0:32801 embed=True head=True next=None replicas=4
 ```
 
-`embed=True head=True` matters: the row engine needs a stage that both embeds and owns
-`lm_head`, i.e. a single-node span. Both `row mode` and `batched row engine` appear when
-the width is above 1; with width 1 neither appears and the chain still works, one session
-at a time per replica. A multi-node chain never shows them - a stage that does not embed
-or does not own the head cannot run the row engine.
+`embed=True head=True` is the standalone case. A multi-node stage can also run a
+row engine now, but only when `BLOOMBEE_CHAIN_BATCH` is set explicitly above 1 on
+**every** stage of the pipeline. The first stage then logs `token_in=True`, downstream
+stages `token_in=False`; an edge stage that owns the head logs `head_only=True` and
+applies the head after the downstream answer. Without the explicit variable the
+multi-node pipeline keeps the replica path. The distributed mode is opt-in: on the
+2026-12-17 VPN test it was slower than replicas (edge, N=4, width 4: 54.8 tok/s Σ
+against 107.0 for replicas); test it on your own link before relying on it.
 
 ## 4. Client
 
@@ -322,7 +325,7 @@ mode).
 | `no free executor replica` (after `BLOOMBEE_CHAIN_ADMISSION_TIMEOUT`) | width is 1, so each connection takes one executor replica and they ran out | `BLOOMBEE_CHAIN_BATCH` > 1 enables the row engine; otherwise raise `BLOOMBEE_MONO_SESSIONS` |
 | CPU is busy at ~100% while only 4 sessions run | off the fast path: the client is driving tokens over RPC (check that the client connects to the chain port, not to the DHT) | use `run_chat` / `ChainSession`, not `benchmark_inference.py` |
 | Throughput about half of the table | 2 nodes instead of 1: every token crosses the LAN | one node with the whole model is the fast configuration; splitting costs ~10.8 ms per step (89 tok/s for two nodes, section 11) |
-| No `row mode:` / `batched row engine` line at start-up | `BLOOMBEE_CHAIN_BATCH=1`, or the worker is a stage of a multi-node chain (`BLOOMBEE_CHAIN_NEXT` set) | rows need a single-node span that embeds and owns the head; with width 1 the chain still works, it just does not batch |
+| No `row mode:` / `batched row engine` line at start-up | `BLOOMBEE_CHAIN_BATCH=1`, or a multi-node stage was started without setting `BLOOMBEE_CHAIN_BATCH` explicitly | standalone spans batch by default; multi-node stages need the same explicit width on every stage; with width 1 the chain still works, it just does not batch |
 | Everything looks right but 4 clients give ~120 tok/s total | clients are sequential, not concurrent (a script that awaits each session) | run the sessions as one `asyncio.gather`, one connection each |
 
 ## 9. Memory, and how far one node goes
@@ -386,9 +389,17 @@ Two-node chain, when the model does not fit one card: the first node takes `0:14
 owns the chain listener, the second takes `14:28` and owns `lm_head`; add
 `-e BLOOMBEE_CHAIN_NEXT=<second-node-ip>:32802` on the first and
 `-e BLOOMBEE_CHAIN_LISTEN=0.0.0.0:32802` on the second, and give both the same
-`--dht_prefix`. The row engine runs only on a single-node span, and this layout always
-sets `BLOOMBEE_CHAIN_NEXT`, so the width is 1 and `BLOOMBEE_CHAIN_ADMISSION_TIMEOUT` /
-`BLOOMBEE_MONO_SESSIONS` decide how many clients are admitted. Measured: 89.4 tok/s for
-one stream with a 0.6B model split 14/14. With a CPU second stage, add
-`-e BLOOMBEE_HEAD_ON_EDGE=1` to the GPU node so the CPU never has to stream the head
-matrix.
+`--dht_prefix`. Without an explicit `BLOOMBEE_CHAIN_BATCH` the width is 1 and
+`BLOOMBEE_CHAIN_ADMISSION_TIMEOUT` / `BLOOMBEE_MONO_SESSIONS` decide how many clients
+are admitted. Measured: 89.4 tok/s for one stream with a 0.6B model split 14/14. With
+a CPU second stage, add `-e BLOOMBEE_HEAD_ON_EDGE=1` to the GPU node so the CPU never
+has to stream the head matrix.
+
+To enable the distributed row path, set the same `BLOOMBEE_CHAIN_BATCH` above 1 on
+both stages (it is opt-in precisely because of the transport trade-off). The first
+stage batches token input, the downstream stage batches hidden input, and an edge node
+with `lm_head` batches the head after the downstream answer. The row engine chooses its
+mode from the stage role (`row_engine_modes` in `decode_chain.py`); the server logs
+`token_in/token_out/head_only`. The per-stage widths must match: rows are capacity, not
+a queue. For a linear layout (head on the tail) use `BLOOMBEE_HEAD_ON_EDGE=0`; the tail
+then owns `lm_head` and logs `token_in=False token_out=True`.

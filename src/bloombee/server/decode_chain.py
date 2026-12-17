@@ -178,27 +178,34 @@ class ChainClient:
 
 
 class RowEngine:
-    """One batched replay serves one token per session (one KV row each).
+    """Batch one local span step per row; each row is one chain session.
 
     The replay width is the deployment's `rows` (BLOOMBEE_CHAIN_BATCH), never the
     number of clients currently online: a narrower GEMM selects a different tiling,
     and at an fp16 near-tie that flips a token. With a fixed width the same prompt
     decodes to the same tokens whether one client is connected or all of them.
 
-    The stage owns a single executor with `rows` KV slots. A connection takes a row
-    for its session; a small scheduler collects the pending token of every row and
-    hands them to one replay, then scatters the results. Weights are read once for
-    all rows, which is what makes several clients cheap instead of additive.
+    A stage owns one executor with `rows` KV slots. Each connection takes a row;
+    a scheduler collects the pending input of every row and hands them to one
+    replay, then scatters the results. The same scheduler works for token-input
+    first stages and hidden-input downstream stages. A stage with a downstream
+    link can additionally batch the head-only graph after the downstream answer.
     """
 
-    def __init__(self, executor: Any, rows: int) -> None:
+    def __init__(self, executor: Any, rows: int, *, token_in: bool = True,
+                 token_out: bool = True, head_only: bool = False) -> None:
         self.executor = executor
         self.rows = int(rows)
+        self.token_in = bool(token_in)
+        self.token_out = bool(token_out)
+        self.head_only = bool(head_only)
         self._free = list(range(self.rows))
         self._pending = {}
         self._task: Optional[asyncio.Task] = None
-        # prefill and step both run in worker threads; the executor's KV/positions
-        # are shared, so they must never run at the same time
+        self._pending_head = {}
+        self._head_task: Optional[asyncio.Task] = None
+        # prefill/step/head all run in worker threads; the executor's KV, row
+        # buffers and sampling counters are shared, so they must never overlap
         self._lock = asyncio.Lock()
 
     @property
@@ -215,37 +222,83 @@ class RowEngine:
     def release(self, row: int) -> None:
         self._free.append(row)
 
-    async def prefill(self, row: int, ids: torch.Tensor) -> torch.Tensor:
+    async def prefill(self, row: int, payload: torch.Tensor) -> torch.Tensor:
+        """Prompt of one row: tokens for a first stage, hidden for a later stage."""
+        loop = asyncio.get_running_loop()
         async with self._lock:
-            return await asyncio.get_running_loop().run_in_executor(None, self.executor.prefill_row, row, ids)
+            if self.token_in:
+                fn = lambda: self.executor.prefill_row(
+                    row, payload, out_tokens=self.token_out)
+            else:
+                fn = lambda: self.executor.prefill_hidden_row(
+                    row, payload, out_tokens=self.token_out)
+            return await loop.run_in_executor(None, fn)
 
-    async def step(self, row: int, token: int) -> int:
+    async def step(self, row: int, token: int) -> Any:
+        if not self.token_in:
+            raise RuntimeError("row engine: this stage takes hidden states, not token ids")
+        return await self._enqueue(row, int(token))
+
+    async def step_hidden(self, row: int, hidden: torch.Tensor) -> Any:
+        if self.token_in:
+            raise RuntimeError("row engine: this stage takes token ids, not hidden states")
+        return await self._enqueue(row, hidden)
+
+    async def _enqueue(self, row: int, payload: Any) -> Any:
         fut = asyncio.get_running_loop().create_future()
-        self._pending[row] = (int(token), fut)
+        self._pending[row] = (payload, fut)
         if self._task is None or self._task.done():
             self._task = asyncio.get_running_loop().create_task(self._pump())
         return await fut
 
+    def _window(self) -> float:
+        return float(os.environ.get("BLOOMBEE_CHAIN_BATCH_WINDOW_MS", "1.0")) / 1000.0
+
+    async def _settle(self, pending: dict, active: int) -> None:
+        """Wait up to the batch window, but return as soon as every active row is in.
+
+        A fixed `sleep(window)` paid the whole window even when all sessions
+        submitted together; over a slow link that made a larger window strictly
+        worse. Polling the pending count at sub-millisecond granularity keeps the
+        latency of a full batch small while still allowing a longer window to
+        synchronize jittery clients.
+        """
+        window = self._window()
+        if window <= 0 or len(pending) >= active:
+            return
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + window
+        while len(pending) < active:
+            remain = deadline - loop.time()
+            if remain <= 0:
+                break
+            await asyncio.sleep(min(0.0005, remain))
+
     async def _pump(self) -> None:
         loop = asyncio.get_running_loop()
-        window = float(os.environ.get("BLOOMBEE_CHAIN_BATCH_WINDOW_MS", "1.0")) / 1000.0
         while self._pending:
-            if window > 0 and len(self._pending) < self.active:
-                # Give the other *connected* sessions a moment to submit their token,
-                # so one replay serves several sessions instead of one at a time.
-                # Waiting for rows nobody holds would be pure latency: with one
-                # client online this branch is never taken.
-                await asyncio.sleep(window)
+            await self._settle(self._pending, self.active)
             batch, self._pending = self._pending, {}
-            tokens = torch.zeros(self.rows, 1, dtype=torch.long)
             active = torch.zeros(self.rows, dtype=torch.bool)
-            for row, (tok, _) in batch.items():
-                tokens[row, 0] = tok
-                active[row] = True
+            if self.token_in:
+                tokens = torch.zeros(self.rows, 1, dtype=torch.long)
+                for row, (tok, _) in batch.items():
+                    tokens[row, 0] = int(tok)
+                    active[row] = True
+                fn = lambda: self.executor.step_rows(
+                    tokens, active, out_tokens=self.token_out)
+            else:
+                hidden = torch.zeros(self.rows, 1, self.executor.hidden, dtype=torch.float32)
+                for row, (hid, _) in batch.items():
+                    h = hid[:, -1:] if hid.dim() == 3 and hid.shape[1] > 1 else hid
+                    hidden[row] = h.reshape(1, 1, -1)[0, 0].detach().cpu().to(torch.float32)
+                    active[row] = True
+                fn = lambda: self.executor.step_hidden_rows(
+                    hidden, active, out_tokens=self.token_out)
             _t0 = time.perf_counter()
             try:
                 async with self._lock:
-                    out = await loop.run_in_executor(None, self.executor.step_rows, tokens, active)
+                    out = await loop.run_in_executor(None, fn)
             except Exception as exc:  # fail the waiters instead of leaving them hanging
                 for row, (_, fut) in batch.items():
                     if not fut.done():
@@ -257,15 +310,74 @@ class RowEngine:
                             sorted(batch), int(active.sum()), (time.perf_counter() - _t0) * 1000)
             for row, (_, fut) in batch.items():
                 if not fut.done():
+                    if self.token_out:
+                        fut.set_result(int(out[row, 0]))
+                    else:
+                        fut.set_result(out[row:row + 1])
+
+    async def apply_head(self, row: int, hidden: torch.Tensor) -> int:
+        """Apply the edge node's head to a downstream hidden answer."""
+        if not self.head_only:
+            raise RuntimeError("row engine: head-only mode is not enabled")
+        fut = asyncio.get_running_loop().create_future()
+        self._pending_head[row] = (hidden, fut)
+        if self._head_task is None or self._head_task.done():
+            self._head_task = asyncio.get_running_loop().create_task(self._pump_head())
+        return await fut
+
+    async def _pump_head(self) -> None:
+        loop = asyncio.get_running_loop()
+        while self._pending_head:
+            await self._settle(self._pending_head, self.active)
+            batch, self._pending_head = self._pending_head, {}
+            hidden = torch.zeros(self.rows, 1, self.executor.hidden, dtype=torch.float32)
+            active = torch.zeros(self.rows, dtype=torch.bool)
+            for row, (hid, _) in batch.items():
+                h = hid[:, -1:] if hid.dim() == 3 and hid.shape[1] > 1 else hid
+                hidden[row] = h.reshape(1, 1, -1)[0, 0].detach().cpu().to(torch.float32)
+                active[row] = True
+            _t0 = time.perf_counter()
+            try:
+                async with self._lock:
+                    out = await loop.run_in_executor(
+                        None, lambda: self.executor.apply_head_rows(hidden, active))
+            except Exception as exc:
+                for row, (_, fut) in batch.items():
+                    if not fut.done():
+                        fut.set_exception(exc)
+                self._pending_head.clear()
+                return
+            if TRACE:
+                logger.info("[CHAIN_HEAD] rows=%s took=%.2f ms",
+                            sorted(batch), (time.perf_counter() - _t0) * 1000)
+            for row, (_, fut) in batch.items():
+                if not fut.done():
                     fut.set_result(int(out[row, 0]))
 
 
-class ChainStage:
-    """One pipeline stage. Every connection gets its own executor replica.
+def row_engine_modes(want_embed: bool, want_head: bool,
+                     has_next: bool) -> tuple[bool, bool, bool]:
+    """Modes a chain stage needs from its row executor.
 
-    `pool` is a MonolithicPool: handlers and the chain share the same replicas,
-    so a chain session can never touch an RPC session's KV cache. A replica is
-    taken when a connection is accepted and returned when it closes.
+    The first stage takes token ids from the client; every later stage takes
+    hidden states.  A stage applies the head locally only when it is the end of
+    the pipeline.  With a downstream link the head is applied *after* the
+    downstream answered, so the local span emits hidden states.
+    """
+    return (
+        bool(want_embed),
+        bool(want_head and not has_next),
+        bool(want_head and has_next),
+    )
+
+
+class ChainStage:
+    """One pipeline stage.
+
+    With a row engine, a connection claims a row when its first frame arrives and
+    returns it on close; without one, each connection takes an executor replica
+    from the shared MonolithicPool. A replica is returned when the connection
+    closes, so a chain session never touches an RPC session's KV cache.
     """
 
     def __init__(
@@ -280,8 +392,11 @@ class ChainStage:
         self.want_embed = want_embed
         self.want_head = want_head
         self.next_addr = next_addr
-        # A standalone head stage can batch every connection into one replay.
-        self.engine = engine if next_addr is None and want_head else None
+        # A row engine can sit on any stage: token-in first stage, hidden-in
+        # downstream stage, or an edge stage that applies the head after the
+        # downstream answer.  Its flags were chosen by the server together with
+        # the executor's row graphs.
+        self.engine = engine
         self.max_len = int(getattr(pool.executor(0), "max_len", 0))
         # set by the startup probe: this stage may have no head, but a later one has
         self.downstream_sampling = False
@@ -298,7 +413,7 @@ class ChainStage:
 
 
 class _StageSession:
-    """Per-connection state: one replica, one downstream link, one last token."""
+    """Per-connection state: one row or replica, one downstream link, one last token."""
 
     def __init__(self, stage: ChainStage, writer: asyncio.StreamWriter) -> None:
         self.stage = stage
@@ -369,9 +484,65 @@ class _StageSession:
             self._downstream = ChainClient(host or "127.0.0.1", int(port))
         return await self._downstream.exchange("H", hidden)
 
+    async def _finish(self, kind: str, out: torch.Tensor,
+                      t0: float) -> Tuple[str, torch.Tensor]:
+        """Finish a locally computed result, including the downstream hop."""
+        stage = self.stage
+        if stage.next_addr is None:
+            if stage.want_head and kind != "T":
+                raise RuntimeError("head stage produced hidden states with no downstream")
+            if not stage.want_head and kind != "H":
+                raise RuntimeError("transform stage produced tokens")
+            if TRACE:
+                role = "head+lm" if stage.want_head else "middle"
+                _trace_frame(role, t0, local=time.perf_counter() - t0, down=0.0, payload=out)
+            return kind, out
+        if kind != "H":
+            raise RuntimeError("stage with downstream produced tokens")
+        t_local = time.perf_counter() if TRACE else 0.0
+        resp_kind, resp = await self._to_downstream(out)
+        if stage.want_head and resp_kind == "H":
+            if stage.engine is not None:
+                if not stage.engine.head_only:
+                    raise RuntimeError("head stage with downstream needs head_only row mode")
+                tok = await stage.engine.apply_head(self.row, resp)
+                resp = torch.tensor([[int(tok)]], dtype=torch.long)
+            else:
+                resp = await self._run(self.src.apply_head, resp)
+            resp_kind = "T"
+        if TRACE:
+            role = "edge" if stage.want_head else "middle"
+            _trace_frame(role, t0, local=t_local - t0,
+                         down=time.perf_counter() - t_local, payload=out)
+        return resp_kind, resp
+
     async def handle(self, kind: str, payload) -> Tuple[str, torch.Tensor]:
         t0 = time.perf_counter() if TRACE else 0.0
         head = self.stage.want_head
+        engine = self.stage.engine
+
+        if engine is not None:
+            if kind == "H":
+                if engine.token_in:
+                    raise RuntimeError("token-input stage received hidden states")
+                if payload.shape[1] > 1:
+                    local = await engine.prefill(self.row, payload)
+                else:
+                    out = await engine.step_hidden(self.row, payload)
+                    local = (torch.tensor([[int(out)]], dtype=torch.long)
+                             if engine.token_out else out)
+                local_kind = "T" if engine.token_out else "H"
+                return await self._finish(local_kind, local, t0)
+            if not engine.token_in:
+                raise RuntimeError("hidden-input stage received token ids")
+            if payload.shape[1] > 1:
+                local = await engine.prefill(self.row, payload)
+            else:
+                out = await engine.step(self.row, int(payload[0, -1]))
+                local = (torch.tensor([[int(out)]], dtype=torch.long)
+                         if engine.token_out else out)
+            local_kind = "T" if engine.token_out else "H"
+            return await self._finish(local_kind, local, t0)
 
         if kind == "H":  # hidden states arrive: run this span's layers
             self._reset_if_prompt(payload.shape[1])
@@ -390,13 +561,6 @@ class _StageSession:
             return resp
 
         # 'T': token ids arrive
-        if self.stage.engine is not None:
-            if payload.shape[1] > 1:  # prompt: fill this row's KV, answer with the first token
-                tok = await self.stage.engine.prefill(self.row, payload)
-                _trace_frame("head+lm", t0, local=time.perf_counter() - t0, down=0.0, payload=payload)
-                return "T", tok.reshape(1, 1)
-            tok = await self.stage.engine.step(self.row, int(payload[0, -1]))
-            return "T", torch.tensor([[tok]], dtype=torch.long)
         self._reset_if_prompt(payload.shape[1])
         if self.stage.next_addr is None:  # single stage: embed, layers and head in one span
             out = await self._run(self.src.step_tokens, payload, True)
@@ -417,8 +581,8 @@ class _StageSession:
 
 async def serve_chain(port: int, stage: ChainStage, host: str = "0.0.0.0") -> asyncio.AbstractServer:
     async def handle(reader, writer):
-        # One connection == one session: its own replica, downstream link and last
-        # token, so several clients can drive the same stage concurrently.
+        # One connection == one session: its own row or replica, downstream link
+        # and last token, so several clients can drive the same stage concurrently.
         session = _StageSession(stage, writer)
         try:
             hello = _encode_hello(stage.sampling_enabled(),
@@ -426,15 +590,18 @@ async def serve_chain(port: int, stage: ChainStage, host: str = "0.0.0.0") -> as
                                   stage.max_len)
             writer.write(hello)
             await writer.drain()
-            await session.open()
             while True:
                 kind, payload = await _read_frame(reader)
                 if kind == "P":  # parameters only, no answer
+                    if session.slot is None and session.row is None:
+                        await session.open()
                     await session.apply_sampling(payload)
                     continue
                 if kind == "G":  # generate k tokens without asking the client
                     if session.last is None:
                         raise RuntimeError("'G' frame without a previous token")
+                    if session.slot is None and session.row is None:
+                        await session.open()
                     remaining, cur = int(payload), session.last
                     while remaining > 0:
                         out_kind, out = await session.handle("T", cur)
@@ -446,6 +613,11 @@ async def serve_chain(port: int, stage: ChainStage, host: str = "0.0.0.0") -> as
                         cur = out[:, take - 1:take]
                         session.last = cur
                     continue
+                # The greeting is sent before a row/replica is claimed: a health
+                # probe or a client that disconnects without a prompt must not
+                # occupy capacity in the stage's row engine.
+                if session.slot is None and session.row is None:
+                    await session.open()
                 out_kind, out = await session.handle(kind, payload)
                 if out_kind == "T":
                     session.last = out[:, -1:]
