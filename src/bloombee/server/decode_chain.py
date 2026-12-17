@@ -26,13 +26,23 @@ DHT is not on the data path):
 
 Frames (no protobuf envelope):
     'T' + u32 n + int64[n]                  token ids
-    'H' + u32 rows + u32 dim + float32[...] hidden states
+    'h'/'H' + u32 rows + u32 dim + f16/f32[...] hidden states
     'G' + u32 k                             generate k tokens from the last one
     'S' + u32 flags + u32 rows + u32 max_len  greeting: what this stage can do
     'P' + u32 T_milli + u32 p_milli + u32 seed  per-session sampling parameters
+    'K' + u32 rows                          batch-link handshake
+    'B' + headers + row ids + f16/f32[...]  one batched inter-stage step
+    'C' + u32 row + sampling fields         per-row sampling on a batch link
 
 A token/hidden frame with more than one element starts a new session, a
 single-element frame continues the current one.
+
+The batch link is the performance-critical path for a multi-stage pipeline: one
+frame carries every row that took part in a local replay, and the answer carries
+the tokens (or hidden states) for all of them.  Per-row TCP connections serialise
+every hidden state at the link rate before the receiver can even start a batch,
+so a wide row engine over a slow link otherwise pays a batch-window timeout on
+every step.
 """
 from __future__ import annotations
 
@@ -46,12 +56,52 @@ from typing import Any, Optional, Tuple
 
 import torch
 
+try:
+    import zstandard as _zstd
+except Exception:  # optional: the batched link simply stays uncompressed
+    _zstd = None
+
 logger = logging.getLogger(__name__)
 
 TRACE = os.environ.get("BLOOMBEE_CHAIN_TRACE", "0") == "1"
 
 _U32 = struct.Struct("!I")
 MAX_HIDDEN_ROWS = 8192
+
+# On the GPU fast path the executor already computes in fp16. Widening the same
+# values to fp32 for transport doubled every hidden-state frame for no gain;
+# BLOOMBEE_CHAIN_HIDDEN_DTYPE=float32 restores the old wire format for debugging.
+_HIDDEN_DTYPE_NAME = os.environ.get("BLOOMBEE_CHAIN_HIDDEN_DTYPE", "float16").strip().lower()
+_HIDDEN_DTYPE = torch.float32 if _HIDDEN_DTYPE_NAME in ("float32", "fp32") else torch.float16
+
+_BATCH_PREFILL = 1
+_BATCH_FP16 = 2
+_BATCH_COMPRESSED = 4
+
+_CHAIN_COMPRESS = os.environ.get("BLOOMBEE_CHAIN_COMPRESS", "1").strip().lower() not in (
+    "0", "false", "no", "off",
+)
+_CHAIN_COMPRESS_LEVEL = int(os.environ.get("BLOOMBEE_CHAIN_COMPRESS_LEVEL", "1"))
+_CHAIN_COMPRESS_MIN_BYTES = int(
+    os.environ.get("BLOOMBEE_CHAIN_COMPRESS_MIN_BYTES", "32768")
+)
+_zstd_local = threading.local()
+
+
+def _zstd_compressor():
+    compressor = getattr(_zstd_local, "compressor", None)
+    if compressor is None:
+        compressor = _zstd.ZstdCompressor(level=_CHAIN_COMPRESS_LEVEL)
+        _zstd_local.compressor = compressor
+    return compressor
+
+
+def _zstd_decompressor():
+    decompressor = getattr(_zstd_local, "decompressor", None)
+    if decompressor is None:
+        decompressor = _zstd.ZstdDecompressor()
+        _zstd_local.decompressor = decompressor
+    return decompressor
 
 
 def _trace_frame(role: str, t0: float, *, local: float, down: float, payload: torch.Tensor) -> None:
@@ -75,17 +125,24 @@ def _encode_hidden(hidden: torch.Tensor) -> bytes:
         rows, dim = b * t, d
     else:  # [rows, dim]
         rows, dim = hidden.shape
-    flat = hidden.reshape(rows, dim).detach().to(torch.float32).cpu().contiguous()
-    return b"H" + _U32.pack(rows) + _U32.pack(dim) + flat.numpy().tobytes()
+    flat = hidden.reshape(rows, dim).detach().to(_HIDDEN_DTYPE).cpu().contiguous()
+    kind = b"h" if _HIDDEN_DTYPE == torch.float16 else b"H"
+    return kind + _U32.pack(rows) + _U32.pack(dim) + flat.numpy().tobytes()
 
 
 def _encode_count(k: int) -> bytes:
     return b"G" + _U32.pack(int(k))
 
 
-def _encode_hello(sampling: bool, rows: int, max_len: int) -> bytes:
-    """Greeting: what this stage can do, so a client can tell greedy from sampled."""
-    return b"S" + _U32.pack(1 if sampling else 0) + _U32.pack(int(rows)) + _U32.pack(int(max_len))
+def _encode_hello(sampling: bool, rows: int, max_len: int, batch_link: bool = False) -> bytes:
+    """Greeting: what this stage can do, so a client can tell greedy from sampled.
+
+    Bit 1 advertises that this stage accepts the batched inter-stage protocol.
+    It is only set for a terminal row-engine stage; an upstream stage asks its
+    downstream with a probe and falls back to per-session links when it is absent.
+    """
+    flags = (1 if sampling else 0) | (2 if batch_link else 0)
+    return b"S" + _U32.pack(flags) + _U32.pack(int(rows)) + _U32.pack(int(max_len))
 
 
 def _encode_sampling(temperature: float, top_p: float, seed: int) -> bytes:
@@ -96,6 +153,63 @@ def _encode_sampling(temperature: float, top_p: float, seed: int) -> bytes:
 
 def _encode_frame(kind: str, value: torch.Tensor) -> bytes:
     return _encode_tokens(value) if kind == "T" else _encode_hidden(value)
+
+
+def _encode_batch_request(flags: int, row_ids: list[int], hidden: torch.Tensor) -> bytes:
+    """One B frame: batch header, row ids, then the hidden rows.
+
+    `hidden` is [count, t, dim]. Decode uses t=1 for a batch of rows, prefill
+    uses count=1 and t=prompt length. The payload keeps the executor's fp16
+    values instead of widening them to fp32; on links where the payload is
+    large enough, the high byte lane is zstd-compressed.
+    """
+    if hidden.dim() == 2:
+        hidden = hidden.unsqueeze(0)
+    count, t, dim = hidden.shape
+    if count != len(row_ids) or count <= 0 or t <= 0:
+        raise ValueError("batch frame must have one row id per hidden row")
+    dtype = hidden.dtype if hidden.dtype in (torch.float16, torch.float32) else _HIDDEN_DTYPE
+    if dtype == torch.float16:
+        flags |= _BATCH_FP16
+    payload = hidden.detach().to(dtype).cpu().contiguous()
+    ids = struct.pack(f"!{count}I", *[int(r) for r in row_ids])
+    raw = payload.numpy().tobytes()
+    body = raw
+    # The high byte lane of fp16 activations is the compressible one: it holds
+    # the sign, exponent and top mantissa bits.  Keeping the low lane raw gives
+    # the same ratio as compressing both, at half the CPU cost.
+    if (_CHAIN_COMPRESS and _zstd is not None
+            and len(raw) >= _CHAIN_COMPRESS_MIN_BYTES):
+        elem = payload.element_size()
+        numel = count * t * dim
+        if elem == 2:
+            high, low = raw[1::2], raw[0::2]
+        else:
+            high = raw[3::4]
+            low = bytearray(len(raw) - numel)
+            low[0::3] = raw[0::4]
+            low[1::3] = raw[1::4]
+            low[2::3] = raw[2::4]
+            low = bytes(low)
+        comp_high = _zstd_compressor().compress(high)
+        body = _U32.pack(len(comp_high)) + comp_high + low
+        if len(body) < len(raw):
+            flags |= _BATCH_COMPRESSED
+        else:
+            body = raw
+    header = struct.pack("!IIII", int(flags), count, t, dim)
+    return b"B" + header + ids + body
+
+
+def _encode_batch_hello(rows: int) -> bytes:
+    return b"K" + _U32.pack(int(rows))
+
+
+def _encode_batch_sampling(row: int, temperature: float, top_p: float, seed: int) -> bytes:
+    return (b"C" + _U32.pack(int(row))
+            + _U32.pack(int(round(max(0.0, temperature) * 1000)))
+            + _U32.pack(int(round(min(1.0, max(0.0, top_p)) * 1000)))
+            + _U32.pack(int(seed) & 0xFFFFFFFF))
 
 
 async def _read_frame(reader: asyncio.StreamReader) -> Tuple[str, Any]:
@@ -109,17 +223,60 @@ async def _read_frame(reader: asyncio.StreamReader) -> Tuple[str, Any]:
         return "G", int(k)
     if kind == b"S":  # server greeting: flags, rows, max_len
         flags, rows, max_len = struct.unpack("!III", await reader.readexactly(12))
-        return "S", bool(flags & 1), int(rows), int(max_len)
+        return "S", bool(flags & 1), int(rows), int(max_len), bool(flags & 2)
     if kind == b"P":  # per-session sampling: temperature, top-p (milli), seed
         t_ms, p_ms, seed = struct.unpack("!III", await reader.readexactly(12))
         return "P", (t_ms / 1000.0, p_ms / 1000.0, int(seed))
-    if kind == b"H":
+    if kind in (b"H", b"h"):
         (rows,) = _U32.unpack(await reader.readexactly(4))
         (dim,) = _U32.unpack(await reader.readexactly(4))
         if rows > MAX_HIDDEN_ROWS:
             raise ValueError(f"hidden frame too large: rows={rows}")
-        raw = await reader.readexactly(4 * rows * dim)
-        return "H", torch.frombuffer(bytearray(raw), dtype=torch.float32).view(1, rows, dim)
+        dtype = torch.float16 if kind == b"h" else torch.float32
+        width = 2 if dtype == torch.float16 else 4
+        raw = await reader.readexactly(width * rows * dim)
+        return "H", torch.frombuffer(bytearray(raw), dtype=dtype).view(1, rows, dim)
+    if kind == b"K":
+        (rows,) = _U32.unpack(await reader.readexactly(4))
+        return "K", int(rows)
+    if kind == b"B":
+        flags, count, t, dim = struct.unpack("!IIII", await reader.readexactly(16))
+        if count <= 0 or count > MAX_HIDDEN_ROWS or t <= 0:
+            raise ValueError(f"bad batch shape: count={count} t={t}")
+        raw_ids = await reader.readexactly(4 * count)
+        row_ids = list(struct.unpack(f"!{count}I", raw_ids))
+        dtype = torch.float16 if flags & _BATCH_FP16 else torch.float32
+        width = 2 if dtype == torch.float16 else 4
+        raw_size = width * count * t * dim
+        if flags & _BATCH_COMPRESSED:
+            if _zstd is None:
+                raise RuntimeError("compressed batch frame requires the zstandard package")
+            (comp_len,) = _U32.unpack(await reader.readexactly(4))
+            comp_high = await reader.readexactly(comp_len)
+            numel = count * t * dim
+            low = await reader.readexactly(raw_size - numel)
+            high = _zstd_decompressor().decompress(
+                comp_high, max_output_size=numel
+            )
+            if len(high) != numel:
+                raise ValueError("compressed high lane has the wrong size")
+            raw = bytearray(raw_size)
+            if width == 2:
+                raw[1::2] = high
+                raw[0::2] = low
+            else:
+                raw[3::4] = high
+                raw[0::4] = low[0::3]
+                raw[1::4] = low[1::3]
+                raw[2::4] = low[2::3]
+            raw = bytes(raw)
+        else:
+            raw = await reader.readexactly(raw_size)
+        hidden = torch.frombuffer(bytearray(raw), dtype=dtype).view(count, t, dim)
+        return "B", (flags, row_ids, hidden)
+    if kind == b"C":
+        row, t_ms, p_ms, seed = struct.unpack("!IIII", await reader.readexactly(16))
+        return "C", (int(row), t_ms / 1000.0, p_ms / 1000.0, int(seed))
     raise ValueError(f"bad frame kind {kind!r}")
 
 
@@ -156,6 +313,7 @@ class ChainClient:
         if kind != "S":
             raise RuntimeError(f"unexpected greeting {kind!r}")
         self.info = tuple(info)
+        self.batch_link = bool(info[3]) if len(info) > 3 else False
 
     async def send_sampling(self, temperature: float, top_p: float, seed: int) -> None:
         """Pass a session's parameters to the stage that actually decides tokens."""
@@ -175,6 +333,144 @@ class ChainClient:
     async def close(self) -> None:
         if self._writer is not None:
             self._writer.close()
+
+
+class ChainBatchLink:
+    """One batched TCP link to the next stage.
+
+    All rows of a stage share this connection. A decode step gathers the hidden
+    output of every row that just ran, sends one B frame, and scatters the
+    returned tokens (or hidden states) back to the waiting sessions. This is
+    what lets a wide row engine work over a slow link: the receiver gets the
+    whole batch at once instead of one serialised 2-4 KiB frame per row, and no
+    per-step window has to guess when the last frame will arrive.
+    """
+
+    def __init__(self, host: str, port: int, engine: "RowEngine") -> None:
+        self._host, self._port = host, port
+        self.engine = engine
+        self.rows = int(engine.rows)
+        self.hidden_dtype = getattr(engine.executor, "dtype", torch.float16)
+        self._reader: Optional[asyncio.StreamReader] = None
+        self._writer: Optional[asyncio.StreamWriter] = None
+        # One request is in flight at a time. Prefills and controls take the
+        # same lock so their frames cannot interleave with a decode batch.
+        self._lock = asyncio.Lock()
+        self._pending: dict[int, tuple[torch.Tensor, asyncio.Future]] = {}
+        self._task: Optional[asyncio.Task] = None
+        self._window = float(
+            os.environ.get("BLOOMBEE_CHAIN_BATCH_LINK_WINDOW_MS", "5.0")
+        ) / 1000.0
+
+    async def _ensure(self) -> None:
+        if self._writer is not None:
+            return
+        reader, writer = await asyncio.open_connection(
+            self._host, self._port, limit=1 << 22
+        )
+        try:
+            writer.get_extra_info("socket").setsockopt(6, 1, 1)
+        except Exception:
+            pass
+        kind, *info = await _read_frame(reader)
+        if kind != "S":
+            raise RuntimeError(f"unexpected greeting {kind!r}")
+        if len(info) < 4 or not info[3]:
+            raise RuntimeError("downstream does not accept the batched chain link")
+        if int(info[1]) != self.rows:
+            raise RuntimeError(
+                f"batched link width mismatch: upstream {self.rows}, downstream {info[1]}"
+            )
+        self._reader, self._writer = reader, writer
+        self._writer.write(_encode_batch_hello(self.rows))
+        await self._writer.drain()
+
+    async def _exchange(self, frame: bytes) -> Tuple[str, torch.Tensor]:
+        async with self._lock:
+            await self._ensure()
+            self._writer.write(frame)
+            await self._writer.drain()
+            return await _read_frame(self._reader)
+
+    async def _control(self, frame: bytes) -> None:
+        async with self._lock:
+            await self._ensure()
+            self._writer.write(frame)
+            await self._writer.drain()
+
+    async def set_sampling(self, row: int, temperature: float, top_p: float, seed: int) -> None:
+        await self._control(
+            _encode_batch_sampling(row, temperature, top_p, seed)
+        )
+
+    async def prefill(self, row: int, hidden: torch.Tensor) -> Tuple[str, torch.Tensor]:
+        if hidden.dim() == 2:
+            hidden = hidden.unsqueeze(0)
+        frame = _encode_batch_request(_BATCH_PREFILL, [row], hidden)
+        return await self._exchange(frame)
+
+    async def decode(self, row: int, hidden: torch.Tensor) -> Any:
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        self._pending[row] = (hidden, fut)
+        if self._task is None or self._task.done():
+            self._task = loop.create_task(self._pump())
+        return await fut
+
+    async def _settle(self) -> None:
+        active = max(1, int(self.engine.active))
+        if self._window <= 0 or len(self._pending) >= active:
+            return
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._window
+        while len(self._pending) < active:
+            remain = deadline - loop.time()
+            if remain <= 0:
+                break
+            await asyncio.sleep(min(0.0005, remain))
+
+    async def _pump(self) -> None:
+        loop = asyncio.get_running_loop()
+        while self._pending:
+            await self._settle()
+            batch, self._pending = self._pending, {}
+            rows = list(batch)
+            try:
+                # Preserve the request's row order so the reply's columns match.
+                hidden = torch.cat(
+                    [batch[r][0].reshape(1, 1, -1).to(self.hidden_dtype) for r in rows],
+                    dim=0,
+                )
+                frame = _encode_batch_request(0, rows, hidden)
+                kind, out = await self._exchange(frame)
+                if kind == "T":
+                    out = out.reshape(-1)
+                    if out.numel() != len(rows):
+                        raise RuntimeError(
+                            f"batched link answered {out.numel()} tokens for {len(rows)} rows"
+                        )
+                    values = [
+                        ("T", torch.tensor([[int(out[i])]], dtype=torch.long))
+                        for i in range(len(rows))
+                    ]
+                elif kind == "H":
+                    if out.shape[1] != len(rows):
+                        raise RuntimeError(
+                            f"batched link answered {out.shape[1]} rows for {len(rows)}"
+                        )
+                    values = [("H", out[:, i:i + 1, :]) for i in range(len(rows))]
+                else:
+                    raise RuntimeError(f"batched link answered with {kind!r}")
+            except Exception as exc:
+                for _hidden, fut in batch.values():
+                    if not fut.done():
+                        fut.set_exception(exc)
+                self._pending.clear()
+                return
+            for row, value in zip(rows, values):
+                _hidden, fut = batch[row]
+                if not fut.done():
+                    fut.set_result(value)
 
 
 class RowEngine:
@@ -199,6 +495,7 @@ class RowEngine:
         self.token_in = bool(token_in)
         self.token_out = bool(token_out)
         self.head_only = bool(head_only)
+        self.hidden_dtype = getattr(executor, "dtype", torch.float32)
         self._free = list(range(self.rows))
         self._pending = {}
         self._task: Optional[asyncio.Task] = None
@@ -244,6 +541,39 @@ class RowEngine:
             raise RuntimeError("row engine: this stage takes token ids, not hidden states")
         return await self._enqueue(row, hidden)
 
+    async def step_hidden_batch(self, row_ids: list[int], hidden: torch.Tensor) -> torch.Tensor:
+        """Decode a whole batch received on the batched inter-stage link.
+
+        The executor's graph is fixed at the deployment width, so the batch is
+        scattered into a full-width buffer and the inactive rows are padded. The
+        worker thread runs the same replay as the per-row scheduler would; only
+        the transport changed.
+        """
+        if self.token_in:
+            raise RuntimeError("row engine: this stage takes token ids, not hidden states")
+        if hidden.dim() != 3 or hidden.shape[1] != 1:
+            raise RuntimeError("row engine: a decode batch must be [count, 1, hidden]")
+        if any(r < 0 or r >= self.rows for r in row_ids):
+            raise RuntimeError("row engine: batch row id out of range")
+        if len(set(row_ids)) != len(row_ids):
+            raise RuntimeError("row engine: duplicate row id in batch")
+        full = torch.zeros(
+            self.rows, 1, self.executor.hidden, dtype=self.hidden_dtype
+        )
+        active = torch.zeros(self.rows, dtype=torch.bool)
+        for i, row in enumerate(row_ids):
+            full[row] = hidden[i, 0].to(self.hidden_dtype)
+            active[row] = True
+        loop = asyncio.get_running_loop()
+        async with self._lock:
+            out = await loop.run_in_executor(
+                None,
+                lambda: self.executor.step_hidden_rows(
+                    full, active, out_tokens=self.token_out
+                ),
+            )
+        return out[row_ids]
+
     async def _enqueue(self, row: int, payload: Any) -> Any:
         fut = asyncio.get_running_loop().create_future()
         self._pending[row] = (payload, fut)
@@ -288,10 +618,10 @@ class RowEngine:
                 fn = lambda: self.executor.step_rows(
                     tokens, active, out_tokens=self.token_out)
             else:
-                hidden = torch.zeros(self.rows, 1, self.executor.hidden, dtype=torch.float32)
+                hidden = torch.zeros(self.rows, 1, self.executor.hidden, dtype=self.hidden_dtype)
                 for row, (hid, _) in batch.items():
                     h = hid[:, -1:] if hid.dim() == 3 and hid.shape[1] > 1 else hid
-                    hidden[row] = h.reshape(1, 1, -1)[0, 0].detach().cpu().to(torch.float32)
+                    hidden[row] = h.reshape(1, 1, -1)[0, 0].detach().cpu().to(self.hidden_dtype)
                     active[row] = True
                 fn = lambda: self.executor.step_hidden_rows(
                     hidden, active, out_tokens=self.token_out)
@@ -330,11 +660,11 @@ class RowEngine:
         while self._pending_head:
             await self._settle(self._pending_head, self.active)
             batch, self._pending_head = self._pending_head, {}
-            hidden = torch.zeros(self.rows, 1, self.executor.hidden, dtype=torch.float32)
+            hidden = torch.zeros(self.rows, 1, self.executor.hidden, dtype=self.hidden_dtype)
             active = torch.zeros(self.rows, dtype=torch.bool)
             for row, (hid, _) in batch.items():
                 h = hid[:, -1:] if hid.dim() == 3 and hid.shape[1] > 1 else hid
-                hidden[row] = h.reshape(1, 1, -1)[0, 0].detach().cpu().to(torch.float32)
+                hidden[row] = h.reshape(1, 1, -1)[0, 0].detach().cpu().to(self.hidden_dtype)
                 active[row] = True
             _t0 = time.perf_counter()
             try:
@@ -400,6 +730,10 @@ class ChainStage:
         self.max_len = int(getattr(pool.executor(0), "max_len", 0))
         # set by the startup probe: this stage may have no head, but a later one has
         self.downstream_sampling = False
+        self.downstream_batch = False
+        self.downstream_rows = 0
+        # one shared, batched link for every row when the downstream accepts it
+        self.batch_link: Optional[ChainBatchLink] = None
 
     def sampling_enabled(self) -> bool:
         """Can this chain sample? Either here or on the stage that owns the head."""
@@ -455,10 +789,15 @@ class _StageSession:
             # This stage has no head: the tokens are decided further down, so the
             # parameters belong to that stage's session (whose position, KV and step
             # count mirror this one).
-            if self._downstream is None:
-                host, _, port = self.stage.next_addr.rpartition(":")
-                self._downstream = ChainClient(host or "127.0.0.1", int(port))
-            await self._downstream.send_sampling(temperature, top_p, seed)
+            if self.stage.batch_link is not None and self.row is not None:
+                await self.stage.batch_link.set_sampling(
+                    self.row, temperature, top_p, seed
+                )
+            else:
+                if self._downstream is None:
+                    host, _, port = self.stage.next_addr.rpartition(":")
+                    self._downstream = ChainClient(host or "127.0.0.1", int(port))
+                await self._downstream.send_sampling(temperature, top_p, seed)
             return
         try:
             if self.stage.engine is not None:
@@ -484,8 +823,8 @@ class _StageSession:
             self._downstream = ChainClient(host or "127.0.0.1", int(port))
         return await self._downstream.exchange("H", hidden)
 
-    async def _finish(self, kind: str, out: torch.Tensor,
-                      t0: float) -> Tuple[str, torch.Tensor]:
+    async def _finish(self, kind: str, out: torch.Tensor, t0: float,
+                      *, prefill: bool = False) -> Tuple[str, torch.Tensor]:
         """Finish a locally computed result, including the downstream hop."""
         stage = self.stage
         if stage.next_addr is None:
@@ -500,7 +839,13 @@ class _StageSession:
         if kind != "H":
             raise RuntimeError("stage with downstream produced tokens")
         t_local = time.perf_counter() if TRACE else 0.0
-        resp_kind, resp = await self._to_downstream(out)
+        if self.row is not None and stage.batch_link is not None:
+            if prefill:
+                resp_kind, resp = await stage.batch_link.prefill(self.row, out)
+            else:
+                resp_kind, resp = await stage.batch_link.decode(self.row, out)
+        else:
+            resp_kind, resp = await self._to_downstream(out)
         if stage.want_head and resp_kind == "H":
             if stage.engine is not None:
                 if not stage.engine.head_only:
@@ -525,24 +870,26 @@ class _StageSession:
             if kind == "H":
                 if engine.token_in:
                     raise RuntimeError("token-input stage received hidden states")
-                if payload.shape[1] > 1:
+                prefill = payload.shape[1] > 1
+                if prefill:
                     local = await engine.prefill(self.row, payload)
                 else:
                     out = await engine.step_hidden(self.row, payload)
                     local = (torch.tensor([[int(out)]], dtype=torch.long)
                              if engine.token_out else out)
                 local_kind = "T" if engine.token_out else "H"
-                return await self._finish(local_kind, local, t0)
+                return await self._finish(local_kind, local, t0, prefill=prefill)
             if not engine.token_in:
                 raise RuntimeError("hidden-input stage received token ids")
-            if payload.shape[1] > 1:
+            prefill = payload.shape[1] > 1
+            if prefill:
                 local = await engine.prefill(self.row, payload)
             else:
                 out = await engine.step(self.row, int(payload[0, -1]))
                 local = (torch.tensor([[int(out)]], dtype=torch.long)
                          if engine.token_out else out)
             local_kind = "T" if engine.token_out else "H"
-            return await self._finish(local_kind, local, t0)
+            return await self._finish(local_kind, local, t0, prefill=prefill)
 
         if kind == "H":  # hidden states arrive: run this span's layers
             self._reset_if_prompt(payload.shape[1])
@@ -579,6 +926,50 @@ class _StageSession:
         return "T", tokens
 
 
+async def _serve_batch_link(reader: asyncio.StreamReader,
+                            writer: asyncio.StreamWriter,
+                            stage: ChainStage) -> None:
+    """Serve the batched inter-stage protocol on one persistent connection.
+
+    The upstream stage owns the row ids: it acquired them for its client
+    sessions and sends the same ids with every batch. A terminal stage has no
+    client sessions of its own on this link, so there is no per-connection
+    admission to do here.
+    """
+    engine = stage.engine
+    if engine is None or engine.token_in or stage.next_addr is not None:
+        raise RuntimeError("this stage cannot serve a batched inter-stage link")
+    while True:
+        kind, payload = await _read_frame(reader)
+        if kind == "C":
+            row, temperature, top_p, seed = payload
+            engine.set_sampling(row, temperature, top_p, seed)
+            continue
+        if kind != "B":
+            raise RuntimeError(f"unexpected frame {kind!r} on the batched link")
+        flags, row_ids, hidden = payload
+        _t0 = time.perf_counter() if TRACE else 0.0
+        if flags & _BATCH_PREFILL:
+            if len(row_ids) != 1:
+                raise RuntimeError("a prefill batch carries exactly one row")
+            out = await engine.prefill(row_ids[0], hidden)
+        else:
+            if hidden.shape[1] != 1:
+                raise RuntimeError("a decode batch must carry one token per row")
+            out = await engine.step_hidden_batch(row_ids, hidden)
+        _t1 = time.perf_counter() if TRACE else 0.0
+        if out.dtype == torch.long:
+            await _write_frame(writer, "T", out.reshape(1, -1))
+        else:
+            await _write_frame(writer, "H", out)
+        if TRACE:
+            logger.info(
+                "[CHAIN_LINK] rows=%d cols=%d compute=%.2f ms write=%.2f ms",
+                len(row_ids), hidden.shape[1],
+                (_t1 - _t0) * 1000.0, (time.perf_counter() - _t1) * 1000.0,
+            )
+
+
 async def serve_chain(port: int, stage: ChainStage, host: str = "0.0.0.0") -> asyncio.AbstractServer:
     async def handle(reader, writer):
         # One connection == one session: its own row or replica, downstream link
@@ -587,11 +978,25 @@ async def serve_chain(port: int, stage: ChainStage, host: str = "0.0.0.0") -> as
         try:
             hello = _encode_hello(stage.sampling_enabled(),
                                   stage.engine.rows if stage.engine is not None else len(stage.pool),
-                                  stage.max_len)
+                                  stage.max_len,
+                                  batch_link=(stage.engine is not None
+                                              and not stage.engine.token_in
+                                              and stage.next_addr is None))
             writer.write(hello)
             await writer.drain()
             while True:
                 kind, payload = await _read_frame(reader)
+                if kind == "K":
+                    expected = stage.engine.rows if stage.engine is not None else -1
+                    if stage.engine is None or stage.engine.token_in or stage.next_addr is not None:
+                        raise RuntimeError("this stage does not accept a batched link")
+                    if int(payload) != expected:
+                        raise RuntimeError(
+                            f"batch link width {payload} does not match this stage's {expected}"
+                        )
+                    logger.info("[CHAIN] batched inter-stage link: %d rows", expected)
+                    await _serve_batch_link(reader, writer, stage)
+                    return
                 if kind == "P":  # parameters only, no answer
                     if session.slot is None and session.row is None:
                         await session.open()
@@ -630,7 +1035,9 @@ async def serve_chain(port: int, stage: ChainStage, host: str = "0.0.0.0") -> as
             await session.close()
             writer.close()
 
-    return await asyncio.start_server(handle, host, port, reuse_address=True)
+    return await asyncio.start_server(
+        handle, host, port, limit=1 << 22, reuse_address=True
+    )
 
 
 async def _probe_downstream(stage: "ChainStage", attempts: int = 60, delay: float = 1.0) -> None:
@@ -645,9 +1052,14 @@ async def _probe_downstream(stage: "ChainStage", attempts: int = 60, delay: floa
         try:
             await probe.connect(timeout=2.0)
             stage.downstream_sampling = bool(probe.info[0])
+            stage.downstream_rows = int(probe.info[1]) if len(probe.info) > 1 else 0
+            stage.downstream_batch = bool(probe.info[3]) if len(probe.info) > 3 else False
             await probe.close()
-            logger.info("[CHAIN] downstream %s: sampling=%s", stage.next_addr,
-                        stage.downstream_sampling)
+            logger.info(
+                "[CHAIN] downstream %s: sampling=%s batched_link=%s rows=%d",
+                stage.next_addr, stage.downstream_sampling,
+                stage.downstream_batch, stage.downstream_rows,
+            )
             return
         except Exception:
             await asyncio.sleep(delay)
@@ -671,6 +1083,21 @@ def start_chain_thread(
         asyncio.set_event_loop(loop)
         if stage.next_addr is not None:
             loop.run_until_complete(_probe_downstream(stage))
+            if stage.engine is not None and stage.downstream_batch:
+                if stage.downstream_rows == stage.engine.rows:
+                    next_host, _sep, next_port = stage.next_addr.rpartition(":")
+                    stage.batch_link = ChainBatchLink(
+                        next_host or "127.0.0.1", int(next_port), stage.engine
+                    )
+                    logger.info(
+                        "[CHAIN] batched inter-stage link to %s (%d rows)",
+                        stage.next_addr, stage.engine.rows,
+                    )
+                else:
+                    logger.warning(
+                        "[CHAIN] downstream width %d != local %d; using per-session links",
+                        stage.downstream_rows, stage.engine.rows,
+                    )
         server = loop.run_until_complete(serve_chain(port, stage, host))
         logger.info(
             "[CHAIN] listening on %s:%d embed=%s head=%s next=%s replicas=%d",
@@ -708,6 +1135,7 @@ class ChainSession:
         self.sampling = False
         self.rows = 0
         self.max_len = 0
+        self.batch_link = False
 
     async def set_sampling(self, temperature: float, top_p: float, seed: int = 0) -> None:
         """Ask this stage for temperature / top-p / seed on the session's own row."""
@@ -724,10 +1152,11 @@ class ChainSession:
             self._writer.get_extra_info("socket").setsockopt(6, 1, 1)
         except Exception:
             pass
-        kind, *info = await _read_frame(self._reader)  # greeting: sampling, rows, max_len
+        kind, *info = await _read_frame(self._reader)  # greeting: flags, rows, max_len
         if kind != "S":
             raise RuntimeError(f"unexpected greeting {kind!r}")
-        self.sampling, self.rows, self.max_len = info
+        self.sampling, self.rows, self.max_len, *_ = info
+        self.batch_link = bool(info[3]) if len(info) > 3 else False
 
     async def send(self, ids: torch.Tensor) -> torch.Tensor:
         if self._writer is None:

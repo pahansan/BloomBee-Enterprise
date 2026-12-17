@@ -6,11 +6,19 @@ tests exercise batching, input/output modes and the edge head without a GPU.
 
 from __future__ import annotations
 
+import asyncio
 import unittest
 
 import torch
 
-from bloombee.server.decode_chain import RowEngine, row_engine_modes
+from bloombee.server.decode_chain import (
+    _BATCH_COMPRESSED,
+    RowEngine,
+    _encode_batch_hello,
+    _encode_batch_request,
+    _read_frame,
+    row_engine_modes,
+)
 
 
 class _FakeRowExecutor:
@@ -112,10 +120,50 @@ class RowEngineSchedulingTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await engine.step(0, 3)
 
+    async def test_batch_server_scatters_rows(self):
+        executor = _FakeRowExecutor()
+        engine = RowEngine(executor, 3, token_in=False, token_out=True)
+        results = await engine.step_hidden_batch(
+            [2, 0], torch.zeros(2, 1, 4)
+        )
+        self.assertEqual(executor.calls[-1][2].tolist(), [True, False, True])
+        self.assertEqual(results.tolist(), [[2], [0]])
+
+    async def test_batch_frame_roundtrip_including_compression(self):
+        hidden = torch.randn(16, 1, 1024, dtype=torch.float16)
+        frame = _encode_batch_request(0, list(range(16)), hidden)
+        reader = asyncio.StreamReader()
+        reader.feed_data(frame)
+        reader.feed_eof()
+        kind, payload = await _read_frame(reader)
+        self.assertEqual(kind, "B")
+        flags, row_ids, decoded = payload
+        self.assertEqual(row_ids, list(range(16)))
+        self.assertEqual(decoded.dtype, torch.float16)
+        self.assertTrue(torch.equal(decoded, hidden))
+
+    async def test_batch_frame_compression_flag_and_fp32(self):
+        for dtype in (torch.float16, torch.float32):
+            with self.subTest(dtype=dtype):
+                hidden = torch.zeros(16, 1, 1024, dtype=dtype)
+                frame = _encode_batch_request(0, list(range(16)), hidden)
+                reader = asyncio.StreamReader()
+                reader.feed_data(frame)
+                reader.feed_eof()
+                _kind, (flags, _rows, decoded) = await _read_frame(reader)
+                self.assertTrue(flags & _BATCH_COMPRESSED)
+                self.assertEqual(decoded.dtype, dtype)
+                self.assertTrue(torch.equal(decoded, hidden))
+
+    async def test_batch_hello(self):
+        reader = asyncio.StreamReader()
+        reader.feed_data(_encode_batch_hello(32))
+        reader.feed_eof()
+        kind, payload = await _read_frame(reader)
+        self.assertEqual((kind, payload), ("K", 32))
+
 
 async def _gather(*aws):
-    import asyncio
-
     return await asyncio.gather(*aws)
 
 
